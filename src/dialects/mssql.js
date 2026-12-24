@@ -532,6 +532,102 @@ async function describeTableMetadata(pool, scope, table) {
   };
 }
 
+function xmlAttr(attrs, name) {
+  const match = new RegExp(`${name}="([^"]*)"`).exec(attrs);
+  return match ? match[1] : null;
+}
+
+function parseShowPlanSummary(xml) {
+  const costMatches = [...xml.matchAll(/<StmtSimple\b[^>]*StatementSubTreeCost="([^"]+)"/g)];
+  const estimatedCost = costMatches.reduce((sum, match) => {
+    const value = Number(match[1]);
+    return Number.isFinite(value) ? sum + value : sum;
+  }, 0);
+  const operations = [...xml.matchAll(/<RelOp\b([^>]*)>/g)]
+    .map((match) => {
+      const attrs = match[1];
+      const physicalOp = xmlAttr(attrs, 'PhysicalOp');
+      if (!physicalOp) return null;
+      return {
+        node_id: Number(xmlAttr(attrs, 'NodeId')),
+        physical_op: physicalOp,
+        logical_op: xmlAttr(attrs, 'LogicalOp'),
+        estimated_rows: Number(xmlAttr(attrs, 'EstimateRows')),
+        estimated_io: Number(xmlAttr(attrs, 'EstimateIO')),
+        estimated_cpu: Number(xmlAttr(attrs, 'EstimateCPU')),
+        estimated_subtree_cost: Number(xmlAttr(attrs, 'EstimatedTotalSubtreeCost')),
+      };
+    })
+    .filter(Boolean)
+    .sort((left, right) => right.estimated_subtree_cost - left.estimated_subtree_cost)
+    .slice(0, 5);
+  const missingIndexes = [];
+  for (const group of xml.matchAll(/<MissingIndexGroup\b([^>]*)>([\s\S]*?)<\/MissingIndexGroup>/g)) {
+    const body = group[2];
+    const missing = /<MissingIndex\b([^>]*)>/.exec(body);
+    const tableAttrs = missing ? missing[1] : '';
+    const columns = [];
+    for (const columnGroup of body.matchAll(/<ColumnGroup\b([^>]*)>([\s\S]*?)<\/ColumnGroup>/g)) {
+      const usage = xmlAttr(columnGroup[1], 'Usage');
+      for (const column of columnGroup[2].matchAll(/<Column\b([^>]*)\/?>/g)) {
+        columns.push({ usage, name: xmlAttr(column[1], 'Name') });
+      }
+    }
+    missingIndexes.push({
+      impact: Number(xmlAttr(group[1], 'Impact')),
+      database: xmlAttr(tableAttrs, 'Database'),
+      schema: xmlAttr(tableAttrs, 'Schema'),
+      table: xmlAttr(tableAttrs, 'Table'),
+      columns,
+    });
+  }
+  const warnings = [...xml.matchAll(/<Warnings\b([^>]*)>/g)]
+    .map((match) => match[1].trim().replace(/\/$/, '').trim())
+    .filter(Boolean)
+    .slice(0, 20);
+  return {
+    dialect: 'mssql',
+    format: 'summary',
+    estimated_cost: estimatedCost,
+    top_operations: operations,
+    missing_indexes: missingIndexes.slice(0, 10),
+    warnings,
+  };
+}
+
+async function explainPlan(pool, sqlText, { timeout } = {}) {
+  const configure = (request) => {
+    if (Number.isFinite(timeout) && timeout > 0) request.timeout = timeout;
+    return request;
+  };
+  try {
+    await configure(pool.request()).batch('SET SHOWPLAN_XML ON');
+    const result = await configure(pool.request()).batch(sqlText);
+    const row = result.recordset?.[0];
+    const xml = row ? Object.values(row)[0] : '';
+    if (typeof xml !== 'string' || xml.trim() === '') {
+      throw new AppError('SHOWPLAN_XML returned no plan.', { code: 'EXPLAIN_FAILED' });
+    }
+    return {
+      dialect: 'mssql',
+      format: 'raw',
+      plan_xml: xml,
+      plan_bytes: Buffer.byteLength(xml, 'utf8'),
+    };
+  } finally {
+    try {
+      await configure(pool.request()).batch('SET SHOWPLAN_XML OFF');
+    } catch {
+      // The plan pool is closed after this call, so the session state cannot be reused.
+    }
+  }
+}
+
+function mapExplainResult(raw, { format } = {}) {
+  if (format === 'raw') return raw;
+  return parseShowPlanSummary(raw.plan_xml);
+}
+
 // SQL Server has two namespace levels, so `database` and `schema` are different things and both
 // are used. A database on its own still needs a schema to read from, and the default is the one
 // SQL Server itself uses.
@@ -557,6 +653,10 @@ export function createMssqlDialect({ driver = sql } = {}) {
     extractTableReferences: extractReferences,
     buildPoolConfig,
     createPool: (poolConfig) => new driver.ConnectionPool(poolConfig),
+    createPlanPool: (connection, database) => {
+      const config = buildPoolConfig(connection, database);
+      return new driver.ConnectionPool({ ...config, pool: { ...config.pool, max: 1, min: 0 } });
+    },
     poolUsable: (pool) => Boolean(pool?.connected),
     ready: (pool) => pool.connect(),
     closePool: (pool) => pool.close(),
@@ -570,6 +670,8 @@ export function createMssqlDialect({ driver = sql } = {}) {
     previewPlan,
     mapCatalogRows,
     describeTableMetadata,
+    explainPlan,
+    mapExplainResult,
     resolveScope,
     defaultSchema,
   };

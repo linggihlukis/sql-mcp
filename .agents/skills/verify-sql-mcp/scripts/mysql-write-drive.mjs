@@ -187,7 +187,7 @@ async function main() {
     const listA = await sessionA.request('tools/list', {});
     report.check(
       'mcp.tools-list',
-      (listA.result?.tools ?? []).length === 12,
+      (listA.result?.tools ?? []).length === 13,
       { count: (listA.result?.tools ?? []).length },
     );
 

@@ -252,6 +252,43 @@ export class DatabaseManager {
     return { schema: scope.schema, rows: dialect.mapCatalogRows(rows) };
   }
 
+  async explainQuery(connectionName, sqlText, { database, format = 'summary' } = {}) {
+    if (typeof sqlText !== 'string' || sqlText.trim() === '') {
+      throw new AppError('SQL query must be a non-empty string.', { code: 'INVALID_QUERY' });
+    }
+    const connection = this.getConnection(connectionName);
+    const dialect = this.#dialectFor(connection);
+    // explain_query is always read-only, even on a writable connection.
+    dialect.assertReadOnly(sqlText);
+    const dedicated = typeof dialect.createPlanPool === 'function';
+    let pool;
+    try {
+      if (dedicated) {
+        pool = dialect.createPlanPool(connection, database);
+        await dialect.ready(pool);
+      } else {
+        pool = await this.#poolFor(connection, database);
+      }
+      const raw = await dialect.explainPlan(pool, sqlText, {
+        format,
+        timeout: connection.query_timeout_ms,
+        maxBytes: connection.max_result_bytes,
+      });
+      return dialect.mapExplainResult(raw, { format });
+    } catch (error) {
+      const base = String(error.message || error).replace(/\.$/, '');
+      const permission = /SHOWPLAN permission denied/i.test(base)
+        ? ' Grant SHOWPLAN on the database to this login, or use a login with SHOWPLAN permission.'
+        : '';
+      throw new AppError(`Could not explain query: ${base}.${permission}`, {
+        code: 'EXPLAIN_FAILED',
+        cause: error,
+      });
+    } finally {
+      if (dedicated && pool) await dialect.closePool(pool).catch(() => {});
+    }
+  }
+
   async previewTable({ connection: connectionName, database, schema, table, limit }) {
     const connection = this.getConnection(connectionName);
     const dialect = this.#dialectFor(connection);

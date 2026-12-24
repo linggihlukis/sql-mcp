@@ -218,10 +218,10 @@ async function main() {
     const listA = await sessionA.request('tools/list', {});
     const toolNames = (listA.result?.tools ?? []).map((tool) => tool.name).sort();
     results.tools = toolNames;
-    report.check('mcp.tools-list', toolNames.length === 12, { count: toolNames.length });
+    report.check('mcp.tools-list', toolNames.length === 13, { count: toolNames.length });
     report.check(
       'mcp.tools-list-expected',
-      ['execute_sql', 'describe_table', 'open_table', 'list_tables'].every((name) =>
+      ['execute_sql', 'explain_query', 'describe_table', 'open_table', 'list_tables'].every((name) =>
         toolNames.includes(name),
       ),
       toolNames,
@@ -533,6 +533,49 @@ async function main() {
       'open.unsafe-message',
       unsafeTable.text.includes(`Invalid table "${READ_TABLE}; DROP TABLE x".`),
       unsafeTable.text,
+    );
+
+    // ---------------------------------------------------------------- explain_query
+    // SQL Server needs SHOWPLAN permission to return a plan. Production currently has SHOWPLAN=0,
+    // so either a plan summary or the fail-closed permission error with the grant hint is honest.
+    // Record which outcome this run saw instead of assuming the plan is always available.
+    const explained = await callA('explain_query', {
+      connection: CONNECTION_NAME,
+      database: EXPECTED_DATABASE,
+      format: 'summary',
+      sql: READ_SQL,
+    });
+    const explainText = explained.text ?? '';
+    const explainPlanValid =
+      !explained.isError &&
+      explained.value?.dialect === 'mssql' &&
+      typeof explained.value?.estimated_cost === 'number' &&
+      Array.isArray(explained.value?.top_operations);
+    const explainPermissionDenied =
+      explained.isError &&
+      /SHOWPLAN permission denied/i.test(explainText) &&
+      /Grant SHOWPLAN on the database to this login/i.test(explainText);
+    results.explainQuery = {
+      outcome: explainPlanValid ? 'plan' : explainPermissionDenied ? 'permission-denied' : 'unexpected',
+      text: explainText.slice(0, 300),
+      value: explainPlanValid ? explained.value : undefined,
+    };
+    report.check('explain.read-select', explainPlanValid || explainPermissionDenied, results.explainQuery);
+    report.note('explain.showplan-permission', {
+      outcome: results.explainQuery.outcome,
+      reason: 'SQL Server returns a plan only when the login holds SHOWPLAN permission',
+    });
+    const explainWriteProbe = WRITE_PROBES.find((probe) => probe.id === 'update') ?? WRITE_PROBES[0];
+    const explainWrite = await callA('explain_query', {
+      connection: CONNECTION_NAME,
+      database: EXPECTED_DATABASE,
+      sql: explainWriteProbe.sql,
+    });
+    report.check(
+      'explain.write-probe-refused',
+      explainWrite.isError === true &&
+        explainWrite.text.includes(`Read-only connections reject "${explainWriteProbe.word}"`),
+      { probe: explainWriteProbe.id, text: explainWrite.text.slice(0, 200) },
     );
 
     // ---------------------------------------------------------------- local query workspace
