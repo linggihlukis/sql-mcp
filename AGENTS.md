@@ -1,6 +1,6 @@
 # AGENTS.md
 
-A stdio MCP server giving an MCP client read access to SQL Server and MySQL. 13 tools, one
+A stdio MCP server giving an MCP client read access to SQL Server, MySQL, and PostgreSQL. 13 tools, one
 `config.json`, no port and no GUI. `README.md` is the user manual; this is the short version for an
 agent changing the code.
 
@@ -42,24 +42,39 @@ descriptor. Nothing in `src/tools/` names a dialect.
 ## Config and environment
 
 Credentials are named indirectly through `username_env` and `password_env`. A password variable that
-is unset at all is an error; an empty value is accepted for MySQL. `SQL_MCP_CONFIG` defaults to
-`./config.json` and `SQL_MCP_DATA_DIR` to `./data`, both resolved against the working directory.
-`SQL_MCP_TOOL_PROFILE` defaults to `full` and accepts `core` to omit the three `manage_*` workspace
-tools. The server connects lazily on the first database tool call, so a clean startup proves
-nothing about credentials.
+is unset at all is an error; an empty value is accepted for MySQL, while PostgreSQL requires a
+non-empty password. PostgreSQL connections are read-only in this release: setting `read_only: false`
+fails at startup. `SQL_MCP_CONFIG` defaults to `./config.json` and `SQL_MCP_DATA_DIR` to `./data`,
+both resolved against the working directory. `SQL_MCP_TOOL_PROFILE` defaults to `full` and accepts
+`core` to omit the three `manage_*` workspace tools. The server connects lazily on the first
+database tool call, so a clean startup proves nothing about credentials.
+
+`options` is a driver pass-through object. A key owned by another dialect is rejected; an unknown
+key is forwarded to the driver and can override a default the server sets (for example `max` or
+`statement_timeout`). MySQL keeps `multipleStatements: false` forced regardless of `options`.
 
 ## Invariants and traps
 
-Every tool result is capped twice. `execute_sql` streams rows and stops storing at `max_row_limit`,
-and `toolResult` and `listResult` keep the longest prefix that fits `max_result_bytes`, measured on
-the pretty-printed JSON the client receives. A new tool must route through `listResult` with its
-record list named, or an oversized result is replaced by a notice instead of truncated.
+Every tool result is capped twice. `execute_sql` stops at `max_row_limit` (SQL Server streams rows
+while MySQL and PostgreSQL buffer the full result first), and `toolResult` and `listResult` keep the
+longest prefix that fits `max_result_bytes`, measured on the pretty-printed JSON the client receives.
+A new tool must route through `listResult` with its record list named, or an oversized result is
+replaced by a notice instead of truncated.
 
 `read_only` defaults to `true` and must be a real boolean. The guard rejects a statement before a
 pool opens, so a write that reaches the driver is already a bug. It is a lexer, not a regex, and each
 dialect supplies its own banned words and sequences, so a new lexical rule belongs in the dialect's
 syntax descriptor and never in the shared scanner. `explain_query` always runs the guard, even on a
 writable connection, and opens its SQL Server plan session only after the guard accepts the SQL.
+
+PostgreSQL is read-only in this release. Its dialect sets `readOnlyOnly: true`, which `config.js`
+enforces, and its syntax descriptor rejects `SELECT INTO`, row locks (`FOR UPDATE`/`FOR SHARE`),
+`EXPLAIN ANALYZE`, and writes/DDL. Its lexer handles double-quoted identifiers, `E'...'`/`U&'...'`
+strings, `$$...$$`/`$tag$...$tag$` dollar quotes, and nested block comments. Keep those rules in
+`src/dialects/postgres.js`, not in `syntax.js`.
+
+Block comments are whitespace to the server. `splitStatements` preserves a space when it drops one,
+so `FOR/*c*/UPDATE` and `SELECT a/*c*/INTO x` still expose the banned words to the guard.
 
 Nothing may write to stdout. stdout carries JSON-RPC only and diagnostics go to stderr, and a test
 checks this against a real subprocess. `npm run lint` checks syntax only, so nothing enforces

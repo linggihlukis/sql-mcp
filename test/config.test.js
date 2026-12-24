@@ -122,6 +122,46 @@ test('loadConfig — MySQL connection — accepts an empty password and the 3306
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+test('loadConfig — PostgreSQL connection — uses the 5432 default port and read-only dialect defaults', () => {
+  const { directory, filePath } = temporaryConfig({
+    connections: [{
+      name: 'analytics',
+      db_type: 'postgres',
+      host: '127.0.0.1',
+      database: 'app',
+      username: 'reader',
+      password: 'secret',
+    }],
+  });
+  const config = loadConfig({ env: { SQL_MCP_CONFIG: filePath } });
+  assert.equal(config.connections[0].db_type, 'postgres');
+  assert.equal(config.connections[0].port, 5432);
+  assert.equal(config.connections[0].read_only, true);
+  assert.deepEqual(config.connections[0].options, { application_name: 'sql-mcp' });
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test('loadConfig — PostgreSQL connection — refuses a writable configuration in this release', () => {
+  const { directory, filePath } = temporaryConfig({
+    connections: [{
+      name: 'analytics',
+      db_type: 'postgres',
+      host: '127.0.0.1',
+      database: 'app',
+      username: 'reader',
+      password: 'secret',
+      read_only: false,
+    }],
+  });
+  assert.throws(
+    () => loadConfig({ env: { SQL_MCP_CONFIG: filePath } }),
+    (error) => error.code === 'CONFIG_INVALID'
+      && error.message.includes('db_type "postgres", which is read-only')
+      && error.message.includes('set read_only true'),
+  );
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
 test('loadConfig — SQL Server connection — still refuses an empty password', () => {
   const { directory, filePath } = temporaryConfig({
     connections: [{
@@ -163,7 +203,7 @@ test('loadConfig — unknown db_type — names the supported dialects', () => {
   const { directory, filePath } = temporaryConfig({
     connections: [{
       name: 'local',
-      db_type: 'postgres',
+      db_type: 'oracle',
       host: '127.0.0.1',
       database: 'app',
       username: 'reader',
@@ -172,7 +212,7 @@ test('loadConfig — unknown db_type — names the supported dialects', () => {
   });
   assert.throws(
     () => loadConfig({ env: { SQL_MCP_CONFIG: filePath } }),
-    /use mssql or mysql/,
+    /use mssql or mysql or postgres/,
   );
   fs.rmSync(directory, { recursive: true, force: true });
 });
