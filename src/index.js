@@ -21,6 +21,39 @@ function logError(message, error) {
   process.stderr.write(`[sql-mcp] ${message}: ${errorMessage(error)}\n`);
 }
 
+const READ_ONLY = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
+// execute_sql can write on read_only:false connections, and the workspace tools can mutate local
+// state and execute SQL. Static annotations cannot say "depends on connection", so they stay
+// conservative.
+const CONDITIONALLY_WRITABLE = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+});
+
+const toolAnnotations = {
+  list_connections: READ_ONLY,
+  list_databases: READ_ONLY,
+  list_tables: READ_ONLY,
+  describe_table: READ_ONLY,
+  execute_sql: CONDITIONALLY_WRITABLE,
+  explain_query: READ_ONLY,
+  search_columns: READ_ONLY,
+  get_schema_summary: READ_ONLY,
+  get_erd: READ_ONLY,
+  manage_query_tab: CONDITIONALLY_WRITABLE,
+  manage_saved_queries: CONDITIONALLY_WRITABLE,
+  manage_query_folders: CONDITIONALLY_WRITABLE,
+  open_table: READ_ONLY,
+};
+
 function registerTools(server, handlers) {
   for (const [name, handler] of Object.entries(handlers)) {
     server.registerTool(
@@ -28,6 +61,7 @@ function registerTools(server, handlers) {
       {
         description: toolDescriptions[name],
         inputSchema: schemasForTool(name),
+        annotations: toolAnnotations[name],
       },
       async (args) => {
         try {
