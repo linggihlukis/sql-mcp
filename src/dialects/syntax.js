@@ -89,17 +89,20 @@ function identifierAt(text, index, syntax) {
   for (const entry of syntax.identifierQuotes) {
     if (!text.startsWith(entry.open, index)) continue;
     let cursor = index + entry.open.length;
+    let value = '';
     while (cursor <= text.length) {
       const close = text.indexOf(entry.close, cursor);
-      if (close === -1) return { end: text.length };
+      if (close === -1) return { end: text.length, value: value + text.slice(cursor) };
       // A doubled close delimiter is one literal character inside the identifier, so the identifier
       // continues. Treating it as the end would hand the rest of `[a]]--]` back to the scanner as
       // code, where `--` starts a comment and the remainder disappears.
       if (text.startsWith(entry.close, close + entry.close.length)) {
+        value += text.slice(cursor, close) + entry.close;
         cursor = close + entry.close.length * 2;
         continue;
       }
-      return { end: close + entry.close.length };
+      value += text.slice(cursor, close);
+      return { end: close + entry.close.length, value };
     }
   }
   return null;
@@ -264,4 +267,172 @@ function tokenizeWords(statement, syntax) {
   }
   flush();
   return words;
+}
+
+const TABLE_CLAUSE_WORDS = new Set([
+  'WHERE', 'ON', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'FULL', 'OUTER', 'CROSS', 'GROUP', 'ORDER',
+  'HAVING', 'UNION', 'EXCEPT', 'INTERSECT', 'SET', 'VALUES', 'USING', 'WITH', 'LIMIT', 'OFFSET',
+  'FOR', 'AS', 'SELECT', 'FROM', 'UPDATE', 'INTO', 'DELETE', 'INSERT', 'BY', 'AND', 'OR',
+]);
+
+function readToken(text, index, syntax) {
+  const char = text[index];
+  const stringQuote = stringQuoteAt(syntax, char);
+  if (stringQuote) {
+    let cursor = index + 1;
+    while (cursor < text.length) {
+      if (stringQuote.backslash && text[cursor] === '\\') {
+        cursor += 2;
+        continue;
+      }
+      if (text[cursor] === stringQuote.quote) {
+        if (stringQuote.doubled && text[cursor + 1] === stringQuote.quote) {
+          cursor += 2;
+          continue;
+        }
+        cursor += 1;
+        break;
+      }
+      cursor += 1;
+    }
+    return { token: null, end: cursor };
+  }
+  const identifier = identifierAt(text, index, syntax);
+  if (identifier) {
+    return {
+      token: { kind: 'ident', value: identifier.value ?? text.slice(index, identifier.end) },
+      end: identifier.end,
+    };
+  }
+  if (lineCommentAt(text, index, syntax)) {
+    let cursor = index;
+    while (cursor < text.length && text[cursor] !== '\n') cursor += 1;
+    return { token: null, end: cursor };
+  }
+  const block = blockCommentAt(text, index, syntax);
+  if (block) return { token: null, end: block.end };
+  if (syntax.wordChars.test(char)) {
+    let cursor = index;
+    while (cursor < text.length && syntax.wordChars.test(text[cursor])) cursor += 1;
+    return { token: { kind: 'word', value: text.slice(index, cursor) }, end: cursor };
+  }
+  if (char === '.' || char === ',' || char === '(' || char === ')' || char === ';') {
+    return { token: { kind: 'punct', value: char }, end: index + 1 };
+  }
+  return { token: null, end: index + 1 };
+}
+
+function tokenizeSql(sqlText, syntax) {
+  const tokens = [];
+  let index = 0;
+  while (index < sqlText.length) {
+    if (/\s/.test(sqlText[index])) {
+      index += 1;
+      continue;
+    }
+    const { token, end } = readToken(sqlText, index, syntax);
+    if (token) tokens.push(token);
+    index = end;
+  }
+  return tokens;
+}
+
+function isKeyword(token, word) {
+  return token?.kind === 'word' && token.value.toUpperCase() === word;
+}
+
+function isName(token) {
+  return token?.kind === 'word' || token?.kind === 'ident';
+}
+
+function isAliasStop(token) {
+  return token?.kind === 'word' && TABLE_CLAUSE_WORDS.has(token.value.toUpperCase());
+}
+
+function parseTableRef(tokens, start) {
+  if (!isName(tokens[start])) return null;
+  const parts = [tokens[start].value];
+  let index = start + 1;
+  while (
+    tokens[index]?.kind === 'punct'
+    && tokens[index].value === '.'
+    && isName(tokens[index + 1])
+  ) {
+    parts.push(tokens[index + 1].value);
+    index += 2;
+  }
+  return {
+    ref: {
+      schema: parts.length >= 2 ? parts[parts.length - 2] : null,
+      table: parts[parts.length - 1],
+    },
+    next: index,
+  };
+}
+
+/**
+ * Table references after FROM, JOIN, UPDATE, and INTO, skipping comments and strings.
+ *
+ * The dialect's syntax descriptor decides what a comment, string, or quoted identifier is. Quoted
+ * identifiers keep their inner value, so `[dbo].[Users]` and `` `eosys`.`departments` `` resolve
+ * the same way as their unquoted forms. Subqueries after `FROM (` produce no reference of their
+ * own; their inner FROM is still scanned on its own.
+ */
+export function extractTableReferences(sqlText, syntax) {
+  if (typeof sqlText !== 'string') return [];
+  const tokens = tokenizeSql(sqlText, syntax);
+  const refs = [];
+  const seen = new Set();
+  const add = (ref) => {
+    const key = `${(ref.schema ?? '').toLowerCase()}.${ref.table.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push(ref);
+  };
+  const skipAlias = (cursor) => {
+    if (isKeyword(tokens[cursor], 'AS') && isName(tokens[cursor + 1])) return cursor + 2;
+    if (isName(tokens[cursor]) && !isAliasStop(tokens[cursor])) return cursor + 1;
+    return cursor;
+  };
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.kind !== 'word') continue;
+    const word = token.value.toUpperCase();
+    if (word !== 'FROM' && word !== 'JOIN' && word !== 'UPDATE' && word !== 'INTO') continue;
+    let cursor = i + 1;
+    if (word === 'FROM') {
+      while (cursor < tokens.length) {
+        const parsed = parseTableRef(tokens, cursor);
+        if (!parsed) break;
+        add(parsed.ref);
+        cursor = skipAlias(parsed.next);
+        if (tokens[cursor]?.kind === 'punct' && tokens[cursor].value === ',') {
+          cursor += 1;
+          continue;
+        }
+        break;
+      }
+      i = Math.max(i, cursor - 1);
+      continue;
+    }
+    const parsed = parseTableRef(tokens, cursor);
+    if (!parsed) continue;
+    add(parsed.ref);
+    cursor = skipAlias(parsed.next);
+    i = Math.max(i, cursor - 1);
+  }
+  return refs;
+}
+
+/** Splits a dotted object name such as `dbo.Users` or `eosys.departments` into schema and table. */
+export function splitQualifiedName(name) {
+  const parts = String(name)
+    .split('.')
+    .map((part) => part.replace(/^[\[\]`"]+|[\[\]`"]+$/g, '').trim())
+    .filter(Boolean);
+  if (parts.length === 0) return { schema: null, table: String(name) };
+  return {
+    schema: parts.length >= 2 ? parts[parts.length - 2] : null,
+    table: parts[parts.length - 1],
+  };
 }
