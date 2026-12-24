@@ -4,7 +4,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 Read this index before driving the server, then use the matching feature file as the recipe.
 
 `sql-mcp` is a stdio MCP server. Its user surface is an MCP client session, not a browser. There
-are 12 tools; the map groups them by what a user is trying to accomplish.
+are 13 tools; the map groups them by what a user is trying to accomplish.
 
 ## Baseline preconditions
 
@@ -31,6 +31,11 @@ are 12 tools; the map groups them by what a user is trying to accomplish.
   (or named by `SQL_MCP_VERIFY_MYSQL_CONNECTION`), so they exit `2` until one is configured.
   `mysql-write-drive.mjs` drives `eosys` and is the writable path. The SQL Server recipes below
   remain the production path.
+- PostgreSQL verification is parameterized the same way: `postgres-doctor.mjs` and
+  `postgres-drive.mjs` use the connection named `postgres` (or
+  `SQL_MCP_VERIFY_POSTGRES_CONNECTION`), schema `public` (or `SQL_MCP_VERIFY_POSTGRES_SCHEMA`), and a
+  readable table discovered from `pg_catalog` (or `SQL_MCP_VERIFY_POSTGRES_TABLE`). No local database,
+  role, password, or fixture table is hardcoded. PostgreSQL is read-only in this release.
 
 ## Driving conventions
 
@@ -80,6 +85,9 @@ then uses exactly four H2 sections in this order.
   `execute: true` also runs a guarded read.
 - [Write path on a writable MySQL connection](write-path.md) covers the result shape of DML and DDL
   on `read_only: false`, the `manage_query_tab` execution result, and the read-only refusal.
+- [PostgreSQL read-only verification](postgres-readonly.md) covers the PostgreSQL dialect: role
+  privileges, `pg_catalog` metadata, `EXPLAIN`, `open_table`, guarded writes, and direct-`pg`
+  agreement.
 
 ## Not covered by a stand-in
 
@@ -87,4 +95,5 @@ The SQL Server write path is only verifiable as *refused*, because production de
 disposable database exists (`dbcreator = 0`, `CREATE ANY DATABASE = 0`). No local SQL Server
 stand-in is reachable on this machine; see the SKILL.md section "A stand-in for the SQL Server write
 path does not exist on this machine". The writable MySQL path is covered by `mysql-write-drive.mjs`
-against the local Laragon server.
+against the local Laragon server. PostgreSQL is read-only-only in this release, so its writable
+path is not covered until write support exists.

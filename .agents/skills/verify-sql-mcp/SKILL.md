@@ -7,7 +7,7 @@ description: Verify the sql-mcp stdio MCP server by driving it with a real MCP c
 
 `sql-mcp` is a stdio MCP server, not a web app. There is no browser, no port, and no GUI. A user
 surface here is an MCP client session: a process that speaks newline-delimited JSON-RPC over stdin
-and stdout, which the server turns into SQL against SQL Server.
+and stdout, which the server turns into SQL against the selected configured database.
 
 Everything below drives the server the way Zed and the harness actually launch it, and proves the
 result against a second, independent view of the same database.
@@ -111,7 +111,7 @@ node .agents/skills/verify-sql-mcp/scripts/drive.mjs --run <run dir printed by d
 `drive.mjs` runs one serialized drive and writes `drive.json` next to the proof. What it proves:
 
 1. **One MCP client session** — `initialize` then `tools/list`, as raw newline-delimited JSON-RPC.
-   Every frame, both directions, is recorded to `frames-A-raw.jsonl`. All 12 tools are expected.
+   Every frame, both directions, is recorded to `frames-A-raw.jsonl`. All 13 tools are expected.
 2. **One read tool, proven twice.** `execute_sql` reads `dbo._DIM_BranchGroup`. The same read is
    then repeated by a **second independent session** — a different process driven through the
    official MCP SDK client, not hand-written frames — and by a **direct DB connection** with no MCP
@@ -169,9 +169,9 @@ read-only proof is a precondition: the negative test is only safe because of it.
 
 ## MySQL
 
-The server speaks two dialects. `mysql-doctor.mjs` and `mysql-drive.mjs` are the MySQL counterparts
-of the two commands above, and they share the session machinery, reporting and evidence handling in
-`lib.mjs`.
+The server speaks SQL Server, MySQL, and PostgreSQL. `mysql-doctor.mjs` and `mysql-drive.mjs` are
+the MySQL counterparts of the two commands above, and they share the session machinery, reporting
+and evidence handling in `lib.mjs`.
 
 ```powershell
 node .agents/skills/verify-sql-mcp/scripts/mysql-doctor.mjs
@@ -183,10 +183,11 @@ They drive the connection named `mysql` in `config.json` — the local Laragon s
 `SQL_MCP_VERIFY_MYSQL_CONNECTION`. The read target is fixed in `mysql-lib.mjs` rather than
 discovered, so a run cannot silently drift to another table.
 
-**The MySQL login is not read-only, and this is the one place the two dialects differ in kind.**
-`eosys` holds `ALL PRIVILEGES` on its own schemas (recorded as `direct.grants` in the doctor). A
-MySQL doctor therefore cannot prove safety the way the SQL Server one does, by showing the login is
-powerless. The read-only guard is the enforcement point, so the doctor proves it directly:
+**The MySQL login is not read-only, so this helper differs in kind from the SQL Server and
+PostgreSQL doctors.** `eosys` holds `ALL PRIVILEGES` on its own schemas (recorded as
+`direct.grants` in the doctor). A MySQL doctor therefore cannot prove safety the way the SQL Server
+one does, by showing the login is powerless. The read-only guard is the enforcement point, so the
+doctor proves it directly:
 
 | Check | Requirement |
 | --- | --- |
@@ -213,8 +214,8 @@ things specific to MySQL:
 - **Column metadata against `information_schema`.** Types, nullability and `COLUMN_KEY = 'PRI'` are
   compared to what the catalog says, not to what the tool said last time. This is where a string
   leaking through as a boolean would surface, since `Boolean('NO')` is `true`.
-- **Both dialects in one server.** `list_connections` must report the mssql and mysql entries side
-  by side, which is the only check that the dialect seam holds for a mixed config.
+- **Multiple dialects in one server.** `list_connections` must report the configured mssql and mysql
+  entries side by side, which is the check that the dialect seam holds for a mixed config.
 
 The `eosys` schema declares no foreign keys, so `get_erd` returning `total_relationships: 0` is
 recorded as `INFO`, not asserted. A non-zero count there would be a fabricated edge.
@@ -260,6 +261,66 @@ header's count; that translation lives in `src/dialects/mysql.js`, not in the to
 practice, so a `TEMPORARY` table or a transaction can appear to persist. Two calls in flight take
 different pool connections and the session state disappears (`Table ... doesn't exist`). Do not
 build a drive that depends on session state, and do not document transactions as supported.
+
+## PostgreSQL
+
+PostgreSQL is read-only in this release. `postgres-doctor.mjs` and `postgres-drive.mjs` are the
+PostgreSQL counterparts of the commands above. They share the session machinery, reporting and
+evidence handling in `lib.mjs`.
+
+```powershell
+node .agents/skills/verify-sql-mcp/scripts/postgres-doctor.mjs
+node .agents/skills/verify-sql-mcp/scripts/postgres-drive.mjs --run <run dir printed by doctor>
+```
+
+The helpers are parameterized; they do not hardcode a database, role, password, or fixture table.
+They drive the connection named `postgres` in `config.json` unless
+`SQL_MCP_VERIFY_POSTGRES_CONNECTION` names another one. The target schema defaults to `public`
+(`SQL_MCP_VERIFY_POSTGRES_SCHEMA`), and the first readable table or view in that schema is
+discovered from `pg_catalog` (`SQL_MCP_VERIFY_POSTGRES_TABLE` pins an exact object). Set
+`SQL_MCP_VERIFY_POSTGRES_LOGIN` to make the helpers refuse any other login.
+
+The PostgreSQL doctor proves read-only before any drive:
+
+| Check | Requirement |
+| --- | --- |
+| `config.connection` | `db_type: postgres`, `read_only: true`, credentials resolve from env or `.env` |
+| `direct.database-matches-config` | the direct connection landed on the configured database |
+| `role.*-denied` | the login is not superuser, createdb, createrole, replication, or bypassrls |
+| `database.create-denied` | `CREATE` on the current database is not granted |
+| `schema.create-denied` | no non-system schema grants `CREATE` to the login |
+| `tables.write-denied` | no user table or view grants `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` (including column-level grants) |
+| `guard.*` | every write, row-lock, `SELECT INTO`, `EXPLAIN ANALYZE`, CTE-write, and comment-bypass probe is refused with `READ_ONLY_VIOLATION` |
+| `guard.probes-never-reach-the-driver`, `guard.a-read-does-reach-the-driver` | a counting dialect separates a guard refusal from a driver error |
+| `target.discovered`, `direct.read-shape` | a readable object was found and the bounded direct read returned a shape |
+
+`postgres-drive.mjs` proves the same shape as the SQL Server drive — two independent sessions, a
+direct `pg` connection as the witness, every refusal named, and a bounded fingerprint that must not
+move — plus PostgreSQL specifics:
+
+- **A database is not a schema.** Every recorded call must name the selected connection and either
+  omit `database` or name the configured database; every schema argument must name the target
+  schema. The scope audit checks the request frames, not a log line.
+- **`pg_catalog` metadata.** `list_tables`, `describe_table` (with and without
+  `include_metadata`), `search_columns`, `get_schema_summary`, and `get_erd` are compared with the
+  direct catalog. Indexes, constraints, nullability, primary keys, row estimates, and comments are
+  checked for the real shape.
+- **`open_table`.** The preview is compared with the direct `SELECT * ... LIMIT 100`, and a missing
+  table and an unsafe identifier are refused.
+- **The whole tool surface.** All 13 tools are called, including the local workspace lifecycle and
+  `manage_query_tab` with `execute: true` on the read query; the same tab route and `execute_sql`
+  both refuse write probes.
+
+Every write probe is a write by construction and is expected to be refused before the driver. The
+doctor proves the login has no write or create privilege as the second layer, so even a broken
+guard cannot mutate the target. The fingerprint is a bounded sample (`LIMIT 500`) rather than a
+full-table scan, so it stays safe on a large production table. `EXPLAIN` runs
+`EXPLAIN (FORMAT JSON) <sql>` without `ANALYZE`; `planning_time_ms` is omitted when the engine does
+not report it.
+
+**Do not hardcode a fixture in the helpers.** If you need a specific target, set
+`SQL_MCP_VERIFY_POSTGRES_SCHEMA` and `SQL_MCP_VERIFY_POSTGRES_TABLE`; do not put a local database
+name, role name, or password in the skill.
 
 ## Evidence
 
@@ -346,6 +407,8 @@ the MCP SDK from the repo's `node_modules`, so no install step is needed.
 | `node .agents/skills/verify-sql-mcp/scripts/mysql-doctor.mjs` | Prove the MySQL guard and capture the baseline; writes `mysql-doctor.json`; exit `2` = blocked (no MySQL connection, or a guard probe not refused) |
 | `node .agents/skills/verify-sql-mcp/scripts/mysql-drive.mjs --run <dir>` | One serialized MySQL drive; writes `mysql-drive.json`; exit `2` = blocked (no MySQL connection, or the doctor did not pass) |
 | `node .agents/skills/verify-sql-mcp/scripts/mysql-write-drive.mjs [--run <dir>]` | One serialized writable-MySQL drive against a scratch table; writes `mysql-write-drive.json`; exit `2` = blocked (no writable connection) |
+| `node .agents/skills/verify-sql-mcp/scripts/postgres-doctor.mjs` | Prove the PostgreSQL login, guard, and baseline; writes `postgres-doctor.json`; exit `2` = blocked or not read-only |
+| `node .agents/skills/verify-sql-mcp/scripts/postgres-drive.mjs --run <dir>` | One serialized PostgreSQL drive; writes `postgres-drive.json`; exit `2` = blocked (no connection, or the doctor did not pass) |
 
 Set `SQL_MCP_VERIFY_LOGIN` and `SQL_MCP_VERIFY_SERVER` in `.env` (or the environment) to the
 read-only login and production host the doctor must see. They are not committed; with either unset,
@@ -367,6 +430,14 @@ Set `SQL_MCP_VERIFY_MYSQL_CONNECTION` to drive a different configured MySQL conn
 `SQL_MCP_VERIFY_MYSQL_LOGIN` to make the MySQL helpers refuse any other login. The second is
 optional because the local server has one account; leaving it unset means the configured login is
 used and reported, not checked.
+
+`scripts/postgres-lib.mjs` holds the PostgreSQL half: a direct `pg` connection, the role and
+privilege proofs, readable-target discovery, the write probes, and fingerprint/catalog queries. It
+re-exports the session and reporting helpers from `lib.mjs` so a PostgreSQL helper imports one file.
+Set `SQL_MCP_VERIFY_POSTGRES_CONNECTION` to drive a different configured PostgreSQL connection,
+`SQL_MCP_VERIFY_POSTGRES_SCHEMA` (default `public`) and `SQL_MCP_VERIFY_POSTGRES_TABLE` to pin the
+read target, and `SQL_MCP_VERIFY_POSTGRES_LOGIN` to refuse any other login. No database name, role
+name, password, or fixture table is hardcoded in the helpers.
 
 ## Defects this skill has reported
 

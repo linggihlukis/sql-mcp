@@ -167,6 +167,10 @@ test('assertReadOnlyQuery — write statement — rejects with a read-only viola
 test('assertReadOnlyQuery — comment-masked write — rejects after stripping comments', () => {
   assert.throws(() => assertReadOnlyQuery('/* SELECT */ DELETE FROM dbo.Users;'), /Read-only connections reject/);
   assert.throws(() => assertReadOnlyQuery('-- SELECT only\nUPDATE dbo.Users SET Name = 2;'), /Read-only connections reject/);
+  assert.throws(
+    () => assertReadOnlyQuery('SELECT abc/*comment*/INTO dbo.NewTable FROM dbo.Users;'),
+    /Read-only connections reject/,
+  );
 });
 
 test('assertReadOnlyQuery — multiple statements — hints to split into separate execute_sql calls', () => {
