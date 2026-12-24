@@ -111,6 +111,7 @@ test('stdio server — real subprocess — returns MCP initialization and all to
     assert.deepEqual(names, [
       'describe_table',
       'execute_sql',
+      'explain_query',
       'get_erd',
       'get_schema_summary',
       'list_connections',

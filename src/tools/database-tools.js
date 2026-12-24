@@ -112,6 +112,14 @@ export function createDatabaseTools({ database }) {
       });
     },
 
+    explain_query: async ({ connection, database: databaseName, format, sql }) => {
+      const value = await database.explainQuery(connection, sql, {
+        database: databaseName,
+        format: format || 'summary',
+      });
+      return toolResult(value, { maxBytes: maxBytesFor(database, connection) });
+    },
+
     execute_sql: async ({ connection, database: databaseName, row_limit: rowLimit, sql }) => {
       const value = await database.query(connection, sql, { database: databaseName, rowLimit });
       // Already bounded by the row limit and the byte cap inside the query layer. This wrapper is the

@@ -63,9 +63,42 @@ function summaryRows() {
   }));
 }
 
+function objectRows() {
+  return Array.from({ length: OBJECTS }, (_, object) => ({
+    schema_name: 'dbo',
+    object_name: `TABLE_${String(object).padStart(3, '0')}`,
+    object_type: 'USER_TABLE',
+    row_estimate: 1000 + object,
+    comment: `Comment for TABLE_${String(object).padStart(3, '0')}`,
+  }));
+}
+
+function metadataColumns() {
+  return Array.from({ length: 80 }, (_, index) => ({
+    column_name: `Metadata_Column_${String(index).padStart(3, '0')}_With_A_Long_Descriptive_Name`,
+    data_type: 'nvarchar',
+    is_nullable: true,
+    default_definition: null,
+    is_identity: false,
+    is_computed: false,
+    is_primary_key: index === 0,
+    comment: 'metadata comment',
+  }));
+}
+
+function planXml() {
+  const operations = Array.from({ length: 120 }, (_, index) =>
+    `<RelOp NodeId="${index}" PhysicalOp="Index Seek" LogicalOp="Index Seek" EstimateRows="${index + 1}" EstimateIO="0.1" EstimateCPU="0.1" EstimatedTotalSubtreeCost="${(120 - index) / 100}" />`,
+  ).join('');
+  return `<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple StatementSubTreeCost="1.2"><QueryPlan>${operations}<Warnings NoJoinPredicate="true" /></QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>`;
+}
+
 function fakeDatabase() {
   const rows = catalogRows();
   const summaries = summaryRows();
+  const objects = objectRows();
+  const metadataCols = metadataColumns();
+  const explainXml = planXml();
   const names = Object.keys(rows[0]);
   const descriptors = names.map((name) => ({ name, nullable: true, type: { declaration: 'nvarchar' } }));
   const descriptorMap = Object.fromEntries(descriptors.map((descriptor) => [descriptor.name, descriptor]));
@@ -85,21 +118,54 @@ function fakeDatabase() {
       this.inputs[name] = value;
     }
 
+    batch(text) {
+      if (text === 'SET SHOWPLAN_XML ON' || text === 'SET SHOWPLAN_XML OFF') {
+        return Promise.resolve({ recordset: [] });
+      }
+      return Promise.resolve({ recordset: [{ 'Microsoft.SQLServer.XEvent.xml': explainXml }] });
+    }
+
     query(text) {
       // list_connections and list_databases read sys.databases; keep that realistic, or the pin
       // measures a payload no real server produces. get_schema_summary asks for one row per object
-      // with a column count, not one row per column.
+      // with a column count, not one row per column. include_metadata adds object metadata, and
+      // describe_table's metadata path is a six-result-set batch.
       const isDatabases = /sys\.databases/i.test(text);
       const isSummary = /AS column_count/i.test(text);
+      const isMetadata = /c\.is_identity/i.test(text);
+      if (isMetadata) {
+        return Promise.resolve({
+          recordsets: [
+            metadataCols,
+            [],
+            [],
+            [],
+            [],
+            [{ table_name: 'TABLE_000', row_estimate: 42, comment: 'metadata table' }],
+          ],
+          recordset: metadataCols,
+        });
+      }
+      const isObjects = /o\.type_desc AS object_type/i.test(text)
+        && !/c\.name AS column_name/i.test(text);
       const selected = isDatabases
         ? databaseNames.map((name) => ({ name }))
         : isSummary
           ? summaries
-          : this.inputs.table
-            ? rows.filter((row) => row.object_name === this.inputs.table)
-            : rows;
-      const top = /TOP\s*\(\s*(\d+)\s*\)/i.exec(text);
-      const kept = top ? selected.slice(0, Number(top[1])) : selected;
+          : isObjects
+            ? objects
+            : this.inputs.table
+              ? rows.filter((row) => row.object_name === this.inputs.table)
+              : rows;
+      const topMatch = /TOP\s*\(\s*(@?[A-Za-z0-9_]+)\s*\)/i.exec(text);
+      let top = null;
+      if (topMatch) {
+        const value = topMatch[1].startsWith('@')
+          ? this.inputs[topMatch[1].slice(1)]
+          : Number(topMatch[1]);
+        if (Number.isInteger(value) && value > 0) top = value;
+      }
+      const kept = top ? selected.slice(0, top) : selected;
       const columns = isDatabases ? databaseDescriptors : descriptors;
 
       if (this.stream) {
@@ -172,10 +238,13 @@ const cases = [
   ['list_connections', () => databaseTools.list_connections()],
   ['list_databases', () => databaseTools.list_databases({ connection })],
   ['list_tables', () => databaseTools.list_tables({ connection, schema: 'dbo' })],
+  ['list_tables include_metadata', () => databaseTools.list_tables({ connection, schema: 'dbo', include_metadata: true })],
   ['get_schema_summary', () => databaseTools.get_schema_summary({ connection, schema: 'dbo' })],
   ['get_erd', () => databaseTools.get_erd({ connection, schema: 'dbo' })],
   ['search_columns', () => databaseTools.search_columns({ connection, schema: 'dbo', pattern: 'Column' })],
   ['describe_table', () => databaseTools.describe_table({ connection, schema: 'dbo', table: 'TABLE_000' })],
+  ['describe_table include_metadata', () => databaseTools.describe_table({ connection, schema: 'dbo', table: 'TABLE_000', include_metadata: true })],
+  ['explain_query summary', () => databaseTools.explain_query({ connection, sql: 'SELECT 1 AS value', format: 'summary' })],
   ['execute_sql', () => databaseTools.execute_sql({ connection, sql: 'SELECT 1 AS value' })],
   ['open_table', () => workspaceTools.open_table({ connection, schema: 'dbo', table: 'TABLE_000' })],
 ];
@@ -211,6 +280,30 @@ for (const [name, call] of cases) {
 }
 
 await database.close();
+
+// explain_query raw is the one result that cannot keep a prefix: the handler fails closed with a
+// bounded notice instead of shipping an oversized plan, so it is checked for the notice shape.
+const rawExplain = await databaseTools.explain_query({
+  connection,
+  sql: 'SELECT 1 AS value',
+  format: 'raw',
+});
+const rawBytes = bytesOf(rawExplain);
+const rawText = rawExplain.content[0]?.text ?? '';
+let rawParsed = null;
+try {
+  rawParsed = JSON.parse(rawText);
+} catch {
+  rawParsed = null;
+}
+record(
+  'explain_query raw fails closed within max_result_bytes',
+  rawBytes <= CAP &&
+    rawParsed?.truncated === true &&
+    rawParsed?.reason === 'result exceeds max_result_bytes' &&
+    rawParsed?.max_bytes === CAP,
+  { bytes: rawBytes, cap: CAP, truncated: rawParsed?.truncated, reason: rawParsed?.reason },
+);
 
 const failed = results.filter((entry) => !entry.ok);
 process.stdout.write(`\n${results.length - failed.length}/${results.length} checks pass\n`);

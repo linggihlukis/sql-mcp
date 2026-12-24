@@ -91,6 +91,7 @@ const toolDescriptions = {
   describe_table: 'Get detailed column info: names, types, nullability, primary keys, foreign keys, defaults. Set include_metadata true for indexes, constraints, identity/computed columns, comments, and row estimates.',
   execute_sql:
     'Execute one SQL statement per call; split multiple statements into separate execute_sql calls. A read returns columns and rows as JSON with a bounded row limit; a write on a writable connection returns affected_rows, insert_id, and info. Read-only connections reject writes before they reach the server.',
+  explain_query: 'Return a read-only execution plan for one SQL statement without executing it. summary returns a bounded cost and operation summary; raw returns the engine plan.',
   search_columns: 'Search for columns across all tables in a schema by name pattern.',
   get_schema_summary: 'Get a lightweight overview of all tables and views in a schema.',
   get_erd: 'Get tables, columns, and foreign-key relationships for a schema.',

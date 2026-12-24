@@ -31,6 +31,12 @@ export const databaseToolSchemas = {
     row_limit: optionalRowLimit.describe('Maximum rows to return (default 500)'),
     sql: z.string().min(1).describe('Single SQL statement to execute; not a semicolon-separated batch'),
   },
+  explain_query: {
+    connection: requiredConnection(),
+    database: optionalDatabase.describe('Database name (defaults to the connection\'s configured database)'),
+    format: z.enum(['summary', 'raw']).optional().describe('summary (default) returns a compact plan; raw returns the engine plan'),
+    sql: z.string().min(1).describe('Single read-only SQL statement to explain; not a semicolon-separated batch'),
+  },
   search_columns: {
     connection: requiredConnection(),
     database: optionalDatabase.describe('Database name (defaults to the connection\'s configured database)'),

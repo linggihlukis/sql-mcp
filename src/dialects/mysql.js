@@ -521,6 +521,19 @@ async function describeTableMetadata(pool, scope, table) {
   };
 }
 
+async function explainPlan(pool, sqlText, { format = 'summary', timeout } = {}) {
+  const [rows] = await pool.query({ sql: `EXPLAIN ${sqlText}`, timeout });
+  return {
+    dialect: 'mysql',
+    format: format === 'raw' ? 'raw' : 'summary',
+    operations: Array.isArray(rows) ? rows : [],
+  };
+}
+
+function mapExplainResult(raw) {
+  return raw;
+}
+
 // A MySQL schema is a database: there is no second namespace level, so both arguments name the same
 // thing. The catalog lives in the schema, so a schema that does not exist has no objects to list,
 // and the caller hears that rather than a connection failure.
@@ -558,6 +571,8 @@ export function createMysqlDialect({ driver = mysql } = {}) {
     previewPlan,
     mapCatalogRows,
     describeTableMetadata,
+    explainPlan,
+    mapExplainResult,
     resolveScope,
     defaultSchema,
   };

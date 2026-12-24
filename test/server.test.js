@@ -51,6 +51,7 @@ test('MCP server — initialize and tools/list — exposes all DB Atelier-compat
   assert.deepEqual(names, [
     'describe_table',
     'execute_sql',
+    'explain_query',
     'get_erd',
     'get_schema_summary',
     'list_connections',
@@ -106,6 +107,7 @@ test('MCP server — tools/list — marks discovery tools read-only and write-ca
     'get_schema_summary',
     'get_erd',
     'open_table',
+    'explain_query',
   ];
   const writable = ['execute_sql', 'manage_query_tab', 'manage_saved_queries', 'manage_query_folders'];
   for (const name of readOnly) {
@@ -143,6 +145,7 @@ test('MCP server — core tool profile — omits the workspace management tools 
   assert.deepEqual(names, [
     'describe_table',
     'execute_sql',
+    'explain_query',
     'get_erd',
     'get_schema_summary',
     'list_connections',

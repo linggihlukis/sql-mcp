@@ -209,10 +209,10 @@ async function main() {
     const listA = await sessionA.request('tools/list', {});
     const toolNames = (listA.result?.tools ?? []).map((tool) => tool.name).sort();
     results.tools = toolNames;
-    report.check('mcp.tools-list', toolNames.length === 12, { count: toolNames.length, tools: toolNames });
+    report.check('mcp.tools-list', toolNames.length === 13, { count: toolNames.length, tools: toolNames });
     report.check(
       'mcp.tools-list-expected',
-      ['execute_sql', 'describe_table', 'open_table', 'list_tables', 'get_erd', 'list_databases']
+      ['execute_sql', 'explain_query', 'describe_table', 'open_table', 'list_tables', 'get_erd', 'list_databases']
         .every((name) => toolNames.includes(name)),
       toolNames,
     );
@@ -253,6 +253,33 @@ async function main() {
       'read.sessionA-row-limit-honoured',
       (readA.value?.rows?.length ?? 0) <= MYSQL_READ_ROW_LIMIT,
       { returned: readA.value?.rows?.length, asked: MYSQL_READ_ROW_LIMIT },
+    );
+
+    // ---------------------------------------------------------------- explain_query
+    const explained = await callA('explain_query', {
+      connection: MYSQL_CONNECTION_NAME,
+      database: MYSQL_READ_SCHEMA,
+      sql: MYSQL_READ_SQL,
+    });
+    results.explainQuery = explained.value;
+    report.check('explain.read-select-not-error', !explained.isError, explained.text);
+    const explainOperations = Array.isArray(explained.value?.operations) ? explained.value.operations : [];
+    report.check(
+      'explain.read-select-operations',
+      explained.value?.dialect === 'mysql' && explainOperations.length > 0,
+      { dialect: explained.value?.dialect, count: explainOperations.length },
+    );
+    const explainWrite = await callA('explain_query', {
+      connection: MYSQL_CONNECTION_NAME,
+      database: MYSQL_READ_SCHEMA,
+      sql: MYSQL_WRITE_PROBES.find((probe) => probe.id === 'update').sql,
+    });
+    report.check(
+      'explain.write-probe-refused',
+      explainWrite.isError &&
+        /Read-only connections/.test(explainWrite.text) &&
+        /reject "UPDATE"/.test(explainWrite.text),
+      explainWrite.text.slice(0, 240),
     );
 
     // ---------------------------------------------------------------- schema metadata
@@ -605,7 +632,7 @@ async function main() {
     });
     report.check(
       'scope.every-discovery-tool-called',
-      ['list_connections', 'list_databases', 'list_tables', 'describe_table', 'search_columns', 'get_schema_summary', 'get_erd', 'open_table', 'execute_sql', 'manage_saved_queries', 'manage_query_folders', 'manage_query_tab']
+      ['list_connections', 'list_databases', 'list_tables', 'describe_table', 'search_columns', 'get_schema_summary', 'get_erd', 'open_table', 'execute_sql', 'explain_query', 'manage_saved_queries', 'manage_query_folders', 'manage_query_tab']
         .every((name) => results.audit.toolsCalled.includes(name)),
       { toolsCalled: results.audit.toolsCalled },
     );
