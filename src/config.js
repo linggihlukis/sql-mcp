@@ -182,6 +182,13 @@ function normalizeConnection(rawConnection, index, env) {
     'connection_timeout_ms',
     name,
   );
+  const readOnly = readOnlyFlag(rawConnection.read_only, name);
+  if (dialect.config.readOnlyOnly && !readOnly) {
+    throw new AppError(
+      `Connection "${name}" uses db_type "${dbType}", which is read-only in this release; set read_only true.`,
+      { code: 'CONFIG_INVALID' },
+    );
+  }
 
   return {
     name,
@@ -191,7 +198,7 @@ function normalizeConnection(rawConnection, index, env) {
     database,
     username: normalizedUsername,
     password,
-    read_only: readOnlyFlag(rawConnection.read_only, name),
+    read_only: readOnly,
     max_row_limit: maxRowLimit,
     max_result_bytes: maxResultBytes,
     query_timeout_ms: queryTimeoutMs,

@@ -38,6 +38,12 @@ export function createReadOnlyGuard(syntax) {
           code: 'READ_ONLY_VIOLATION',
         });
       }
+      const sequence = findSequence(words, sequences);
+      if (sequence) {
+        throw new AppError(`Read-only connections reject statements containing "${sequence}".`, {
+          code: 'READ_ONLY_VIOLATION',
+        });
+      }
       return;
     }
     if (!allowedFirstWords.has(first)) {
@@ -85,6 +91,41 @@ function stringQuoteAt(syntax, char) {
   return syntax.stringQuotes.find((entry) => entry.quote === char);
 }
 
+/**
+ * Returns the string quote that starts at `index`, including a dialect prefix such as PostgreSQL's
+ * `E'...'` or `U&'...'`. The prefix must start a token; an identifier ending in `E` followed by a
+ * quote is not an escape string.
+ */
+function stringStartAt(text, index, syntax) {
+  const previous = index > 0 ? text[index - 1] : '';
+  if (!previous || !syntax.wordChars.test(previous)) {
+    for (const entry of syntax.escapeStringPrefixes ?? []) {
+      const end = index + entry.prefix.length;
+      if (text.slice(index, end).toUpperCase() !== entry.prefix.toUpperCase()) continue;
+      if (text[end] !== entry.quote) continue;
+      return { ...entry, prefixLength: entry.prefix.length };
+    }
+  }
+  const quote = stringQuoteAt(syntax, text[index]);
+  return quote ? { ...quote, prefixLength: 0 } : null;
+}
+
+/**
+ * Skips a PostgreSQL dollar-quoted string such as `$$...$$` or `$tag$...$tag$`. The opening
+ * delimiter cannot touch a preceding identifier, because PostgreSQL treats `name$tag$` as one
+ * identifier rather than the start of a string.
+ */
+function dollarQuoteAt(text, index, syntax) {
+  if (!syntax.dollarQuotes || text[index] !== '$') return null;
+  const previous = index > 0 ? text[index - 1] : '';
+  if (previous && syntax.wordChars.test(previous)) return null;
+  const match = /^\$(?:[\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(text.slice(index));
+  if (!match) return null;
+  const delimiter = match[0];
+  const close = text.indexOf(delimiter, index + delimiter.length);
+  return { end: close === -1 ? text.length : close + delimiter.length };
+}
+
 function identifierAt(text, index, syntax) {
   for (const entry of syntax.identifierQuotes) {
     if (!text.startsWith(entry.open, index)) continue;
@@ -114,8 +155,24 @@ function blockCommentAt(text, index, syntax) {
   // An executable comment runs its body on the server, so treating it as a comment would hide a
   // write from the scanner.
   if (syntax.executableComment && text.startsWith(syntax.executableComment, index)) return null;
-  const end = text.indexOf(close, index + open.length);
-  return { end: end === -1 ? text.length : end + close.length };
+  if (!syntax.blockComment.nested) {
+    const end = text.indexOf(close, index + open.length);
+    return { end: end === -1 ? text.length : end + close.length };
+  }
+  let depth = 1;
+  let cursor = index + open.length;
+  while (cursor < text.length && depth > 0) {
+    if (text.startsWith(open, cursor)) {
+      depth += 1;
+      cursor += open.length;
+    } else if (text.startsWith(close, cursor)) {
+      depth -= 1;
+      cursor += close.length;
+    } else {
+      cursor += 1;
+    }
+  }
+  return { end: cursor };
 }
 
 function lineCommentAt(text, index, syntax) {
@@ -159,11 +216,18 @@ function splitStatements(text, syntax) {
       i += 1;
       continue;
     }
-    const stringQuote = stringQuoteAt(syntax, char);
-    if (stringQuote) {
-      quote = stringQuote;
-      current += char;
-      i += 1;
+    const dollarQuote = dollarQuoteAt(text, i, syntax);
+    if (dollarQuote) {
+      current += text.slice(i, dollarQuote.end);
+      i = dollarQuote.end;
+      continue;
+    }
+    const stringStart = stringStartAt(text, i, syntax);
+    if (stringStart) {
+      quote = stringStart;
+      const openingLength = stringStart.prefixLength + 1;
+      current += text.slice(i, i + openingLength);
+      i += openingLength;
       continue;
     }
     // Quoted identifiers are copied whole, before comments are considered: `[a--b]` is a name, not
@@ -221,17 +285,29 @@ function tokenizeWords(statement, syntax) {
   };
   for (let i = 0; i < statement.length; i += 1) {
     const char = statement[i];
+    const dollarQuote = !quote ? dollarQuoteAt(statement, i, syntax) : null;
+    if (dollarQuote) {
+      i = dollarQuote.end - 1;
+      continue;
+    }
     if (quote) {
       if (quote.backslash && char === '\\') {
         i += 1;
         continue;
       }
-      if (char === quote.quote) quote = null;
+      if (char === quote.quote) {
+        if (quote.doubled && statement[i + 1] === quote.quote) {
+          i += 1;
+          continue;
+        }
+        quote = null;
+      }
       continue;
     }
-    const stringQuote = stringQuoteAt(syntax, char);
-    if (stringQuote) {
-      quote = stringQuote;
+    const stringStart = stringStartAt(statement, i, syntax);
+    if (stringStart) {
+      quote = stringStart;
+      i += stringStart.prefixLength;
       continue;
     }
     const identifier = identifierAt(statement, i, syntax);
@@ -280,16 +356,18 @@ const TABLE_CLAUSE_WORDS = new Set([
 
 function readToken(text, index, syntax) {
   const char = text[index];
-  const stringQuote = stringQuoteAt(syntax, char);
-  if (stringQuote) {
-    let cursor = index + 1;
+  const dollarQuote = dollarQuoteAt(text, index, syntax);
+  if (dollarQuote) return { token: null, end: dollarQuote.end };
+  const stringStart = stringStartAt(text, index, syntax);
+  if (stringStart) {
+    let cursor = index + stringStart.prefixLength + 1;
     while (cursor < text.length) {
-      if (stringQuote.backslash && text[cursor] === '\\') {
+      if (stringStart.backslash && text[cursor] === '\\') {
         cursor += 2;
         continue;
       }
-      if (text[cursor] === stringQuote.quote) {
-        if (stringQuote.doubled && text[cursor + 1] === stringQuote.quote) {
+      if (text[cursor] === stringStart.quote) {
+        if (stringStart.doubled && text[cursor + 1] === stringStart.quote) {
           cursor += 2;
           continue;
         }

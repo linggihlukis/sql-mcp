@@ -84,10 +84,10 @@ export function normalizeResult(result, rowLimit, totalRows = result.recordset.l
 }
 
 function queryErrorHint(message) {
-  if (/Invalid column name|Unknown column/i.test(message)) {
+  if (/Invalid column name|Unknown column|\bcolumn .+? does not exist\b/i.test(message)) {
     return 'Use describe_table or search_columns to verify the column name for this connection and database.';
   }
-  if (/Invalid object name|doesn't exist|Unknown table/i.test(message)) {
+  if (/Invalid object name|doesn't exist|Unknown table|relation ".*" does not exist/i.test(message)) {
     return 'Use list_tables or get_schema_summary to verify the table or view name for this connection and database.';
   }
   return null;
