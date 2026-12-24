@@ -58,9 +58,10 @@ export function createDatabaseTools({ database }) {
         table,
       });
       if (rows.length === 0) {
-        throw new AppError(`Table or view "${effectiveSchema}.${table}" was not found.`, {
-          code: 'TABLE_NOT_FOUND',
-        });
+        throw new AppError(
+          `Table or view "${effectiveSchema}.${table}" was not found. Use list_tables or get_schema_summary to see tables and views for this connection and database.`,
+          { code: 'TABLE_NOT_FOUND' },
+        );
       }
       const columns = rows.filter((row) => row.column_name).map(normalizeColumn);
       return listResult({

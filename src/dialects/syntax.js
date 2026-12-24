@@ -21,9 +21,10 @@ export function createReadOnlyGuard(syntax) {
       throw new AppError('SQL query must be a non-empty statement.', { code: 'INVALID_QUERY' });
     }
     if (statements.length > 1) {
-      throw new AppError('Read-only connections accept a single read statement per call.', {
-        code: 'READ_ONLY_VIOLATION',
-      });
+      throw new AppError(
+        'Read-only connections accept a single read statement per call. Split the SQL into separate execute_sql calls.',
+        { code: 'READ_ONLY_VIOLATION' },
+      );
     }
     const words = tokenizeWords(statements[0], syntax);
     const first = words.find((entry) => entry.depthZero)?.word;

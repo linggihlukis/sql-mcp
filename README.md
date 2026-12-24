@@ -54,9 +54,10 @@ Both files are ignored by Git. Do not commit them.
 ### 3. Edit `config.json`
 
 The example file ships two entries, one SQL Server and one MySQL. Delete the entry you do not need
-rather than leaving it in place, because `list_connections` opens a pool for every configured
-connection and one unreachable entry fails the whole call. Then set `host`, `database`, and the two
-environment variable names. The SQL Server entry looks like this:
+rather than leaving it in place. `list_connections` opens a pool for every configured connection; a
+connection that cannot connect is still reported in its entry with an `error` field and an empty
+`available_databases` list, while the other connections return their databases. Then set `host`,
+`database`, and the two environment variable names. The SQL Server entry looks like this:
 
 ```json
 {
@@ -126,7 +127,8 @@ On Windows, write the paths with forward slashes, as in `C:/path/to/sql-mcp/src/
 Restart the MCP server in your client, then call `list_connections`. A working setup returns one
 entry per configured connection with the databases each one can see and a `read_only` flag, so a
 client can tell which connections accept writes. That call opens a pool for every connection, so it
-also proves the credentials work.
+also proves the credentials work. A connection that fails to connect keeps its entry with
+`available_databases: []` and an `error` message instead of failing the whole call.
 
 A server that starts cleanly has not proven anything yet. The server connects lazily and does not
 touch the database until the first database tool runs.
@@ -345,17 +347,18 @@ The server provides twelve tools.
 | `manage_query_folders` | Create, rename, delete, or list folders. |
 | `manage_query_tab` | Create, open, update, or close editor tabs. |
 
-Every tool except `list_connections` takes `connection`, the `name` from `config.json`, unless the
-action works from an id alone. The schema tools also take an optional `database` and `schema`, which
-default to the connection's configured database and its default schema. `open_table` takes `schema`
-but not `database`. The rest of the `manage_*` arguments are described under
-[Workspace tools](#workspace-tools).
+Every tool except `list_connections` takes `connection`, a connection name from `config.json`, not a
+database name, unless the action works from an id alone. The schema tools also take an optional
+`database` and `schema`, which default to the connection's configured database and its default
+schema. `open_table` takes `schema` but not `database`. The rest of the `manage_*` arguments are
+described under [Workspace tools](#workspace-tools).
 
 ### Discovery tools
 
 `list_connections` takes no arguments. It returns one entry per connection with `name`, `db_type`,
-`database`, and `available_databases`. It opens a pool for every configured connection, so one
-unreachable connection fails the whole call.
+`database`, `read_only`, and `available_databases`. It opens a pool for every configured connection.
+A connection that fails to connect is still included with `available_databases: []` and an `error`
+message, and the other connections are listed normally.
 
 `list_databases` returns `current` and `databases`.
 
