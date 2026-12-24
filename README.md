@@ -1,11 +1,11 @@
 # sql-mcp
 
-A local stdio MCP server that gives an MCP client read access to Microsoft SQL Server and MySQL.
-Browse connections, databases, tables, and columns, run bounded queries, and keep saved queries and
-tabs in a local workspace.
+A local stdio MCP server that gives an MCP client read access to Microsoft SQL Server, MySQL, and
+PostgreSQL. Browse connections, databases, tables, and columns, run bounded queries, and keep saved
+queries and tabs in a local workspace.
 
-Both dialects work through the same thirteen tools, and one `config.json` can hold connections of
-either kind side by side. It runs as a child process of your MCP client. There is no HTTP port, no
+All three dialects work through the same thirteen tools, and one `config.json` can hold connections
+of every kind side by side. It runs as a child process of your MCP client. There is no HTTP port, no
 bearer token, and no GUI.
 
 ## What you get
@@ -19,13 +19,14 @@ bearer token, and no GUI.
 - Bounded recovery hints when a query names a missing column or object.
 - A local workspace for saved queries, folders, and tabs, stored as one JSON file.
 
-If you need to write to a database, this server is not the tool for you. A connection can opt into
-writes with `read_only: false`, but the project is built around read access.
+If you need to write to a database, this server is not the tool for you. SQL Server and MySQL
+connections can opt into writes with `read_only: false`, but the project is built around read access.
+PostgreSQL connections are read-only in this release; `read_only: false` is rejected at startup.
 
 ## Requirements
 
 - Node.js 18.19 or newer. The `mssql` driver requires it.
-- Network access to a SQL Server or MySQL instance, and a login for it.
+- Network access to a SQL Server, MySQL, or PostgreSQL instance, and a login for it.
 - An MCP client that can launch a local process.
 
 ## Quick start
@@ -55,11 +56,12 @@ Both files are ignored by Git. Do not commit them.
 
 ### 3. Edit `config.json`
 
-The example file ships two entries, one SQL Server and one MySQL. Delete the entry you do not need
-rather than leaving it in place. `list_connections` opens a pool for every configured connection; a
-connection that cannot connect is still reported in its entry with an `error` field and an empty
-`available_databases` list, while the other connections return their databases. Then set `host`,
-`database`, and the two environment variable names. The SQL Server entry looks like this:
+The example file ships three entries, one SQL Server, one MySQL, and one PostgreSQL. Delete the
+entries you do not need rather than leaving them in place. `list_connections` opens a pool for every
+configured connection; a connection that cannot connect is still reported in its entry with an
+`error` field and an empty `available_databases` list, while the other connections return their
+databases. Then set `host`, `database`, and the two environment variable names. The SQL Server entry
+looks like this:
 
 ```json
 {
@@ -98,8 +100,8 @@ SQL_MCP_USERNAME=your-sql-login
 SQL_MCP_PASSWORD=your-real-password
 ```
 
-If you kept the MySQL entry, set `MYSQL_USERNAME` and `MYSQL_PASSWORD` too. `.env.example` already
-lists all four names.
+If you kept the MySQL or PostgreSQL entry, set `MYSQL_USERNAME`/`MYSQL_PASSWORD` and
+`POSTGRES_USERNAME`/`POSTGRES_PASSWORD` too. `.env.example` already lists all six names.
 
 The server reads `.env` from beside `config.json`. You do not need to copy it into your client's
 `env` block.
@@ -140,14 +142,15 @@ touch the database until the first database tool runs.
 The client launches the server as a child process and talks JSON-RPC over stdin and stdout.
 
 ```text
-MCP client -> stdio -> sql-mcp -> TCP -> SQL Server or MySQL
+MCP client -> stdio -> sql-mcp -> TCP -> SQL Server, MySQL, or PostgreSQL
 ```
 
 Nothing listens on a port. The process exits when its stdin closes, so a client that disconnects
 does not leave a server running. Diagnostics go to stderr, and stdout carries protocol frames only.
 
 Pools open on the first tool call that needs a database, one pool per connection and database pair.
-The SQL Server pool holds at most five connections and closes idle ones after 30 seconds.
+The SQL Server and PostgreSQL pools hold at most five connections and close idle ones after 30
+seconds.
 
 ## Connect your client
 
@@ -241,20 +244,20 @@ codex mcp add sql-mcp --env SQL_MCP_CONFIG=/path/to/sql-mcp/config.json --env SQ
 | Field | Default | Purpose |
 | --- | --- | --- |
 | `name` | required | Name the tools use to select this connection. Must be unique. |
-| `db_type` | `mssql` | `mssql` or `mysql`. Any other value fails at startup. |
+| `db_type` | `mssql` | `mssql`, `mysql`, or `postgres`. Any other value fails at startup. |
 | `host` | required | Server address. |
-| `port` | `1433` for mssql, `3306` for mysql | Server port. |
+| `port` | `1433` for mssql, `3306` for mysql, `5432` for postgres | Server port. |
 | `database` | required | Default database for this connection. |
 | `username_env` | one of these two | Environment variable name that holds the login. |
 | `username` | one of these two | The login written directly in the file. |
 | `password_env` | one of these two | Environment variable name that holds the password. |
 | `password` | one of these two | The password written directly in the file. |
-| `read_only` | `true` | Reject write statements before they reach the server. Must be a literal `true` or `false`. |
+| `read_only` | `true` | Reject write statements before they reach the server. Must be a literal `true` or `false`. PostgreSQL requires `true` in this release. |
 | `max_row_limit` | `500` | Upper bound on rows a tool may return. |
 | `max_result_bytes` | `262144` | Upper bound on the size of one tool result, in bytes. |
 | `query_timeout_ms` | `60000` | Per-request timeout. |
 | `connection_timeout_ms` | `10000` | Connect timeout. |
-| `options` | per dialect | Driver options, filtered by dialect. |
+| `options` | per dialect | Driver options; keys owned by another dialect are rejected, unknown keys pass through. |
 
 Name the password through `password_env` and keep it out of `config.json`. A literal `password` key
 works, but the file is then a secret you must not commit.
@@ -287,28 +290,76 @@ Three things differ from SQL Server.
   only a schema reads that schema as the database.
 - **An empty password is accepted.** A local MySQL account may have none, so `password: ""` and
   `MYSQL_PASSWORD=` both load. A password variable that is not set at all is still an error.
-- **`options` belong to a dialect.** `charset`, `timezone`, and `ssl` are MySQL's. `encrypt`,
-  `trustServerCertificate`, and `enableArithAbort` are SQL Server's. A key from the other dialect
-  is rejected at startup instead of being passed to a driver that would ignore it. A key no dialect
-  owns is passed through.
+- **`options` belong to a dialect.** `charset` and `timezone` are MySQL's. `encrypt`,
+  `trustServerCertificate`, and `enableArithAbort` are SQL Server's. `ssl` is shared by MySQL and
+  PostgreSQL, and `application_name` is PostgreSQL's. A key from another dialect is rejected at
+  startup instead of being passed to a driver that would ignore it. A key no dialect owns is passed
+  through to the driver unchanged, so it can still take effect and can override a default the
+  server sets (for example `max` or `statement_timeout` in PostgreSQL). Only add keys the driver
+  understands.
 
 `multipleStatements` is always `false` and is not configurable. A second statement is what the
 read-only guard exists to stop, so the driver refuses it too.
 
 `query_timeout_ms` maps to mysql2's `timeout`, which is an inactivity timeout rather than SQL
-Server's per-request deadline. A query that keeps the connection busy past the limit is still
-bounded, but the two dialects measure it differently.
+Server's per-request deadline or PostgreSQL's server-side `statement_timeout` plus driver
+`query_timeout`. A query that keeps the connection busy past the limit is still bounded, but each
+driver measures it differently.
+
+### PostgreSQL
+
+The same shape, with `db_type: "postgres"`. This is one entry in the `connections` array:
+
+```json
+{
+  "name": "postgres",
+  "db_type": "postgres",
+  "host": "127.0.0.1",
+  "port": 5432,
+  "database": "YourDatabase",
+  "username_env": "POSTGRES_USERNAME",
+  "password_env": "POSTGRES_PASSWORD",
+  "read_only": true,
+  "options": { "application_name": "sql-mcp" }
+}
+```
+
+Five things differ from SQL Server.
+
+- **A schema is not a database.** PostgreSQL has both. `database` defaults to the connection's
+  configured database, and `schema` defaults to `public`, which is also the default for every schema
+  tool.
+- **Read-only in this release.** PostgreSQL has no writable path yet. `read_only: false` fails at
+  startup with `CONFIG_INVALID` instead of silently ignoring the setting.
+- **A non-empty password is required.** `password: ""` and `POSTGRES_PASSWORD=` are rejected with
+  `CONFIG_SECRET_MISSING`. A password variable that is not set at all is also an error.
+- **Driver options.** `ssl` and `application_name` are PostgreSQL's. Options owned by another
+  dialect, such as `charset` or `encrypt`, are rejected at startup; unknown keys pass through.
+- **Result handling.** `pg` buffers the full result before the server trims it, like MySQL. The row
+  cap and byte cap apply the same way. `query_timeout_ms` maps to both `statement_timeout` and the
+  driver's `query_timeout`.
+
+The metadata tools (`get_schema_summary`, `list_tables`, `describe_table`, `search_columns`, and
+`get_erd`) query `pg_catalog` rather than `information_schema`. Table and materialized-view metadata
+includes indexes (including `INCLUDE` columns), primary-key, unique, foreign-key, and check
+constraints, identity and generated columns, comments, and row estimates. Row estimates stay `null`
+until the table has been analyzed. `open_table` is a plain `SELECT * FROM schema.table LIMIT n`.
+
+The read-only guard understands PostgreSQL's lexical forms: double-quoted identifiers, `E'...'` and
+`U&'...'` escape strings, `$$...$$` and `$tag$...$tag$` dollar-quoted strings, and nested block
+comments. It rejects `SELECT ... INTO`, `FOR UPDATE`/`FOR SHARE` row locks, `EXPLAIN ANALYZE`, and
+writes or DDL, in addition to the cross-dialect single-statement rule.
 
 ### Dialect support
 
-| | SQL Server (`mssql`) | MySQL (`mysql`) |
-| --- | --- | --- |
-| Catalog source | `sys.objects`, `sys.columns` | `information_schema` |
-| Identifier quoting | `[name]` | `` `name` `` |
-| Default schema | `dbo` | the connection's database |
-| Preview | `SELECT TOP (n) *` | `SELECT * ... LIMIT n` |
-| Read-only enforcement | guard, plus the login's permissions | guard, plus `multipleStatements: false` |
-| Big integers | driver's `bigint` mapping | exact strings above 2^53 (`supportBigNumbers`) |
+| | SQL Server (`mssql`) | MySQL (`mysql`) | PostgreSQL (`postgres`) |
+| --- | --- | --- | --- |
+| Catalog source | `sys.objects`, `sys.columns` | `information_schema` | `pg_catalog` (`pg_class`, `pg_attribute`, `pg_constraint`, `pg_index`) |
+| Identifier quoting | `[name]` | `` `name` `` | `"name"` |
+| Default schema | `dbo` | the connection's database | `public` |
+| Preview | `SELECT TOP (n) *` | `SELECT * ... LIMIT n` | `SELECT * ... LIMIT n` |
+| Read-only enforcement | guard, plus the login's permissions | guard, plus `multipleStatements: false` | guard, plus the login's permissions; read-only-only release |
+| Big integers | driver's `bigint` mapping | exact strings above 2^53 (`supportBigNumbers`) | exact strings (`node-postgres` default for `int8` and `numeric`) |
 
 ### Environment variables
 
@@ -423,6 +474,10 @@ A stored procedure called with `CALL` can return several result sets. The server
 set that carries rows, plus the affected-row count from the trailing status packet. It does not
 return every set.
 
+PostgreSQL connections are read-only in this release, so `read_only: false` fails at startup and
+`execute_sql` only returns read results. The multi-result `CALL` behavior does not apply because the
+PostgreSQL guard refuses `CALL`.
+
 When a statement fails because a column or object name does not exist, the server makes a bounded,
 best-effort catalog lookup before building the error. A bad column reports the available columns
 for up to three referenced tables, with similar names first, and falls back to a name pattern search
@@ -446,6 +501,12 @@ truncating the XML.
 
 On MySQL it runs `EXPLAIN <sql>` on the pooled connection and returns the engine's rows as
 `operations` for either format.
+
+On PostgreSQL it runs `EXPLAIN (FORMAT JSON) <sql>` without `ANALYZE`, so the statement is never
+executed. `summary` returns `estimated_cost`, up to five `top_operations` ranked by total cost, and
+`warnings`; `planning_time_ms` is included only when the engine reports it, which plain `EXPLAIN`
+usually does not. `raw` returns the JSON plan and `plan_bytes`; a raw plan over `max_result_bytes`
+fails closed with the bounded notice instead of truncating the plan.
 
 ### Workspace tools
 
@@ -474,6 +535,9 @@ the same shape `execute_sql` returns, so an affected-row count is not lost.
 cannot write. A connection opts into writes by setting `read_only: false` explicitly. The value must
 be a real boolean, so a string like `"false"` fails at startup instead of silently picking a mode.
 
+PostgreSQL connections are read-only in this release: setting `read_only: false` fails at startup
+with `CONFIG_INVALID`, so there is no writable PostgreSQL path yet.
+
 When a connection is read-only, the server rejects a statement before it reaches the server unless
 it is a single read statement. Writes, DDL, `EXEC`, and multi-statement payloads fail with a
 read-only error, and the rejection happens before a pool opens.
@@ -488,11 +552,17 @@ the update it describes).
 
 On SQL Server the server refuses `INTO`, `OPENROWSET`, `OPENDATASOURCE`, and `USE`.
 
-Both dialects refuse a statement whose only comment-free reading is a write, and both refuse more
-than one statement per call. Both accept a statement that starts with `SELECT`, `VALUES`, `TABLE`,
-`EXPLAIN`, `SHOW`, `DESCRIBE`, or `DESC`. A statement that starts with `WITH` is accepted only when
-it contains no banned word anywhere, because a common table expression can lead into an `UPDATE` or
-a `DELETE`.
+On PostgreSQL the server refuses `SELECT ... INTO` (which creates a table), `FOR UPDATE`,
+`FOR NO KEY UPDATE`, `FOR SHARE`, and `FOR KEY SHARE` (row locks), `EXPLAIN ANALYZE` (which
+executes the statement), and `COPY`, `CALL`, `DO`, and DDL. Its lexer understands double-quoted
+identifiers, `E'...'` and `U&'...'` escape strings, `$$...$$` and `$tag$...$tag$` dollar-quoted
+strings, and nested block comments.
+
+All dialects refuse a statement whose only comment-free reading is a write, and all refuse more
+than one statement per call. SQL Server and MySQL accept a statement that starts with `SELECT`,
+`VALUES`, `TABLE`, `EXPLAIN`, `SHOW`, `DESCRIBE`, or `DESC`; PostgreSQL accepts `SELECT`, `VALUES`,
+`TABLE`, `EXPLAIN`, and `SHOW`. A statement that starts with `WITH` is accepted only when it contains
+no banned word anywhere, because a common table expression can lead into an `UPDATE` or a `DELETE`.
 
 ### Failure modes
 
@@ -521,8 +591,8 @@ bytes. The workspace tools are bounded by bytes only for their list actions and 
 
 `execute_sql` stops storing rows at the row limit. On SQL Server the driver streams, so a statement
 with no bound of its own cannot exhaust the process's memory, and the row count stays exact. On
-MySQL the driver returns the full result first and the server trims it, so a very large result costs
-memory before the cap applies.
+MySQL and PostgreSQL the driver returns the full result first and the server trims it, so a very
+large result costs memory before the cap applies.
 
 Every capped result is bounded by `max_result_bytes`, default 262144 bytes. The cap measures the
 JSON text the client receives, indentation included, because that is what crosses the wire.
@@ -592,6 +662,10 @@ table-reference extractor. `src/tools/` holds the handlers, their zod schemas, a
 Adding a dialect means one entry in `src/dialects/index.js` and its lexical rules in its own syntax
 descriptor. Nothing in `src/tools/` names a dialect.
 
+The PostgreSQL dialect is read-only-only in this release; `POSTGRES_CONFIG.readOnlyOnly` is enforced
+in `src/config.js`. Keep PostgreSQL lexical rules in `src/dialects/postgres.js` rather than adding
+dialect checks to `syntax.js`.
+
 ### Verify against a real database
 
 The test suite proves behaviour without a database. To prove the server works against a real
@@ -624,6 +698,19 @@ The skill targets one specific instance. Change the expected login and database 
 assumes a read-only login, so `doctor.mjs` reports blocked and refuses to drive against a login that
 holds write permissions. That refusal is the point, not a bug. The MySQL helpers read their target
 from `.agents/skills/verify-sql-mcp/scripts/mysql-lib.mjs`, so change that file too.
+
+PostgreSQL has its own pair too. They read the connection named `postgres` (override with
+`SQL_MCP_VERIFY_POSTGRES_CONNECTION`) and pick a readable table in the target schema (default
+`public`; override with `SQL_MCP_VERIFY_POSTGRES_SCHEMA` and `SQL_MCP_VERIFY_POSTGRES_TABLE`). The
+doctor proves the login is not a superuser, cannot create databases or schemas, and has no
+`INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privilege on user tables before recording a bounded read
+target and fingerprint. The drive runs every tool through the real MCP client and compares the read
+against a direct `pg` connection.
+
+```bash
+node .agents/skills/verify-sql-mcp/scripts/postgres-doctor.mjs
+node .agents/skills/verify-sql-mcp/scripts/postgres-drive.mjs --run <run dir from doctor>
+```
 
 ### Live checks are read-only
 

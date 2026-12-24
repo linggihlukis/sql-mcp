@@ -2,7 +2,7 @@
   "name": "sql-mcp",
   "version": "0.1.0",
   "private": true,
-  "description": "Stdio MCP server providing DB Atelier-compatible tools for SQL Server and MySQL.",
+  "description": "Stdio MCP server providing DB Atelier-compatible tools for SQL Server, MySQL, and PostgreSQL.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -16,6 +16,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
     "mssql": "^12.7.2",
-    "mysql2": "^3.24.6"
+    "mysql2": "^3.24.6",
+    "pg": "^8.16.3"
   }
 }

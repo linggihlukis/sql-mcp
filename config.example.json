@@ -33,6 +33,22 @@
       "options": {
         "charset": "utf8mb4"
       }
+    },
+    {
+      "name": "postgres",
+      "db_type": "postgres",
+      "host": "127.0.0.1",
+      "port": 5432,
+      "database": "YourDatabase",
+      "username_env": "POSTGRES_USERNAME",
+      "password_env": "POSTGRES_PASSWORD",
+      "read_only": true,
+      "max_row_limit": 500,
+      "query_timeout_ms": 60000,
+      "connection_timeout_ms": 10000,
+      "options": {
+        "application_name": "sql-mcp"
+      }
     }
   ]
 }

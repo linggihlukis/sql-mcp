@@ -62,6 +62,8 @@ test('mysql guard — hidden writes — rejects the forms MySQL accepts but a re
     'SELECT * FROM t INTO DUMPFILE \'/tmp/leak\';',
     'SELECT 1 INTO @v;',
     'SELECT * FROM t FOR UPDATE;',
+    'SELECT * FROM t FOR/*comment*/UPDATE;',
+    'SELECT 1/*comment*/INTO @v;',
     'SELECT * FROM t LOCK IN SHARE MODE;',
     'WITH c AS (SELECT 1) UPDATE t SET a = 1;',
     'WITH c AS (SELECT 1) DELETE FROM t;',
