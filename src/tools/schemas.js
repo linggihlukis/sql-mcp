@@ -27,7 +27,7 @@ export const databaseToolSchemas = {
     connection: requiredConnection(),
     database: optionalDatabase.describe('Database name (defaults to the connection\'s configured database)'),
     row_limit: optionalRowLimit.describe('Maximum rows to return (default 500)'),
-    sql: z.string().min(1).describe('SQL query to execute'),
+    sql: z.string().min(1).describe('Single SQL statement to execute; not a semicolon-separated batch'),
   },
   search_columns: {
     connection: requiredConnection(),
@@ -56,7 +56,7 @@ export const workspaceToolSchemas = {
     execute: z.boolean().optional().describe('Whether to execute the query immediately (default false)'),
     folderId: z.string().nullable().optional().describe('Folder ID to place the query in (for create; null = root)'),
     queryId: optionalString.describe('Saved query ID to open (required for open)'),
-    sql: optionalString.describe('SQL to write into the editor'),
+    sql: optionalString.describe('SQL to write into the editor; when execute is true it must be a single statement'),
     tabId: optionalString.describe('Tab ID returned from a previous create/open (required for update/close)'),
     title: optionalString.describe('Tab title (optional)'),
   },

@@ -66,6 +66,29 @@ test('MCP server — initialize and tools/list — exposes all DB Atelier-compat
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+test('MCP server — tools/list — states the one-statement-per-call rule in tool metadata', async () => {
+  const { context, directory } = makeContext();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([context.server.connect(serverTransport), clientTransport.start()]);
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  await client.connect(clientTransport);
+  const result = await client.listTools();
+  const executeSql = result.tools.find((tool) => tool.name === 'execute_sql');
+  const manageQueryTab = result.tools.find((tool) => tool.name === 'manage_query_tab');
+  assert.match(executeSql.description, /one SQL statement per call/i);
+  assert.match(executeSql.description, /split multiple statements into separate execute_sql calls/i);
+  assert.match(executeSql.inputSchema.properties.sql.description, /single SQL statement/i);
+  assert.match(executeSql.inputSchema.properties.sql.description, /not a semicolon-separated batch/i);
+  assert.match(manageQueryTab.description, /single-statement read-only guard/i);
+  assert.match(
+    manageQueryTab.inputSchema.properties.sql.description,
+    /when execute is true it must be a single statement/i,
+  );
+  await client.close();
+  await context.server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
 test('MCP server — list_connections — returns JSON text compatible with DB Atelier', async () => {
   const { context, directory } = makeContext();
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
