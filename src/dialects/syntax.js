@@ -181,6 +181,9 @@ function splitStatements(text, syntax) {
     }
     const block = blockCommentAt(text, i, syntax);
     if (block) {
+      // A block comment is whitespace to the server, so replacing it with nothing could join the
+      // tokens on either side (FOR/*c*/UPDATE would read as FORUPDATE and slip past the guard).
+      current += ' ';
       i = block.end;
       continue;
     }
