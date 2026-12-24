@@ -25,6 +25,37 @@ function fakeConfig() {
   };
 }
 
+function managerWithConnections() {
+  return new DatabaseManager({
+    connections: [
+      { name: 'sqlserver_prod', db_type: 'mssql', database: 'Uranus' },
+      { name: 'mysql_local', db_type: 'mysql', database: 'eosys' },
+    ],
+  });
+}
+
+function managerWithQueryError(message) {
+  class ErrorPool {
+    async connect() {
+      return this;
+    }
+
+    request() {
+      const request = new EventEmitter();
+      request.query = () => {
+        request.emit('error', new Error(message));
+      };
+      return request;
+    }
+
+    async close() {}
+  }
+
+  return new DatabaseManager(fakeConfig(), {
+    dialects: { mssql: createMssqlDialect({ driver: { ConnectionPool: ErrorPool } }) },
+  });
+}
+
 test('quoteIdentifier — valid SQL Server identifier — brackets the identifier', () => {
   assert.equal(quoteIdentifier('Order'), '[Order]');
   assert.equal(quoteMultipartIdentifier('dbo.Order'), '[dbo].[Order]');
@@ -136,6 +167,118 @@ test('assertReadOnlyQuery — write statement — rejects with a read-only viola
 test('assertReadOnlyQuery — comment-masked write — rejects after stripping comments', () => {
   assert.throws(() => assertReadOnlyQuery('/* SELECT */ DELETE FROM dbo.Users;'), /Read-only connections reject/);
   assert.throws(() => assertReadOnlyQuery('-- SELECT only\nUPDATE dbo.Users SET Name = 2;'), /Read-only connections reject/);
+});
+
+test('assertReadOnlyQuery — multiple statements — hints to split into separate execute_sql calls', () => {
+  assert.throws(
+    () => assertReadOnlyQuery('SELECT 1; SELECT 2;'),
+    (error) => error.code === 'READ_ONLY_VIOLATION'
+      && error.message.includes('Read-only connections accept a single read statement per call.')
+      && error.message.includes('Split the SQL into separate execute_sql calls.'),
+  );
+});
+
+test('DatabaseManager — getConnection — unknown name — lists available connection names', () => {
+  const manager = managerWithConnections();
+  assert.throws(
+    () => manager.getConnection('missing'),
+    (error) => error.code === 'CONNECTION_NOT_FOUND'
+      && error.message === 'Unknown database connection "missing". Available connections: sqlserver_prod, mysql_local.',
+  );
+});
+
+test('DatabaseManager — getConnection — database name — explains it is not a connection name', () => {
+  const manager = managerWithConnections();
+  for (const name of ['uranus', 'Uranus']) {
+    assert.throws(
+      () => manager.getConnection(name),
+      (error) => error.code === 'CONNECTION_NOT_FOUND'
+        && error.message.includes(`"${name}" is a configured database name, not a connection name.`)
+        && error.message.includes('Available connections: sqlserver_prod, mysql_local.'),
+      name,
+    );
+  }
+});
+
+test('DatabaseManager — getConnection — case variant of a connection name — suggests the exact name', () => {
+  const manager = managerWithConnections();
+  assert.throws(
+    () => manager.getConnection('SQLSERVER_PROD'),
+    (error) => error.code === 'CONNECTION_NOT_FOUND'
+      && error.message.includes('Connection names are case-sensitive; did you mean "sqlserver_prod"?')
+      && error.message.includes('Available connections: sqlserver_prod, mysql_local.'),
+  );
+});
+
+test('DatabaseManager — listConnectionDetails — a failing connection keeps its entry and the call resolves', async () => {
+  class MixedPool {
+    constructor(config) {
+      this.config = config;
+    }
+
+    async connect() {
+      if (this.config.server === 'down-host') throw new Error('login failed for user "reader"');
+      return this;
+    }
+
+    request() {
+      return {
+        query: async () => ({ recordset: [{ name: 'master' }, { name: 'Uranus' }] }),
+      };
+    }
+
+    async close() {}
+  }
+
+  const healthy = fakeConfig().connections[0];
+  const manager = new DatabaseManager(
+    {
+      connections: [
+        { ...healthy, name: 'local' },
+        { ...healthy, name: 'down', host: 'down-host', database: 'Uranus' },
+      ],
+    },
+    { dialects: { mssql: createMssqlDialect({ driver: { ConnectionPool: MixedPool } }) } },
+  );
+
+  const details = await manager.listConnectionDetails();
+  assert.equal(details.length, 2);
+  assert.deepEqual(details[0], {
+    name: 'local',
+    db_type: 'mssql',
+    database: 'master',
+    read_only: true,
+    available_databases: ['master', 'Uranus'],
+  });
+  assert.deepEqual(details[1], {
+    name: 'down',
+    db_type: 'mssql',
+    database: 'Uranus',
+    read_only: true,
+    available_databases: [],
+    error: 'Could not connect to database connection "down" using database "master": login failed for user "reader"',
+  });
+  await manager.close();
+});
+
+test('DatabaseManager — query — invalid column error — appends a describe_table/search_columns hint', async () => {
+  const manager = managerWithQueryError("Invalid column name 'IsEnable'.");
+  await assert.rejects(
+    () => manager.query('local', 'SELECT IsEnable FROM dbo.Users'),
+    (error) => error.code === 'QUERY_FAILED'
+      && error.message === "SQL query failed: Invalid column name 'IsEnable'. Use describe_table or search_columns to verify the column name for this connection and database.",
+  );
+  await manager.close();
+});
+
+test('DatabaseManager — query — invalid object error — appends a list_tables/get_schema_summary hint', async () => {
+  const manager = managerWithQueryError("Invalid object name 'dbo.FACT_Approval'.");
+  await assert.rejects(
+    () => manager.query('local', 'SELECT * FROM dbo.FACT_Approval'),
+    (error) => error.code === 'QUERY_FAILED'
+      && error.message === "SQL query failed: Invalid object name 'dbo.FACT_Approval'. Use list_tables or get_schema_summary to verify the table or view name for this connection and database.",
+  );
+  await manager.close();
 });
 
 test('DatabaseManager — read-only connection — rejects writes before opening a pool', async () => {

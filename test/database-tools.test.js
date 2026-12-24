@@ -98,6 +98,16 @@ test('database tools — describe_table — returns DB Atelier-compatible column
   });
 });
 
+test('database tools — describe_table — missing table hints at list_tables and get_schema_summary', async () => {
+  const database = fakeDatabase([]);
+  const tools = createDatabaseTools({ database });
+  await assert.rejects(
+    () => tools.describe_table({ connection: 'local', table: 'Missing' }),
+    (error) => error.code === 'TABLE_NOT_FOUND'
+      && error.message === 'Table or view "dbo.Missing" was not found. Use list_tables or get_schema_summary to see tables and views for this connection and database.',
+  );
+});
+
 test('database tools — list_tables — maps each object to a name and a table/view type', async () => {
   const database = fakeDatabase([
     { schema_name: 'dbo', object_name: 'Users', object_type: 'USER_TABLE' },

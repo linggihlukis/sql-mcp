@@ -1,4 +1,4 @@
-import { AppError } from './errors.js';
+import { AppError, errorMessage } from './errors.js';
 import { DIALECTS } from './dialects/index.js';
 import { assertReadOnlyQuery, columnDescriptors } from './dialects/mssql.js';
 
@@ -70,6 +70,16 @@ export function normalizeResult(result, rowLimit, totalRows = result.recordset.l
   });
 }
 
+function queryErrorHint(message) {
+  if (/Invalid column name|Unknown column/i.test(message)) {
+    return 'Use describe_table or search_columns to verify the column name for this connection and database.';
+  }
+  if (/Invalid object name|doesn't exist|Unknown table/i.test(message)) {
+    return 'Use list_tables or get_schema_summary to verify the table or view name for this connection and database.';
+  }
+  return null;
+}
+
 export class DatabaseManager {
   constructor(config, { dialects = DIALECTS } = {}) {
     this.connections = new Map(config.connections.map((connection) => [connection.name, connection]));
@@ -88,10 +98,31 @@ export class DatabaseManager {
 
   getConnection(name) {
     const connection = this.connections.get(name);
-    if (!connection) {
-      throw new AppError(`Unknown database connection "${name}".`, { code: 'CONNECTION_NOT_FOUND' });
+    if (connection) return connection;
+    const available = [...this.connections.keys()];
+    const suffix = `Available connections: ${available.join(', ')}.`;
+    const caseMatch = available.find(
+      (candidate) => candidate.toLowerCase() === String(name).toLowerCase(),
+    );
+    if (caseMatch) {
+      throw new AppError(
+        `Unknown database connection "${name}". Connection names are case-sensitive; did you mean "${caseMatch}"? ${suffix}`,
+        { code: 'CONNECTION_NOT_FOUND' },
+      );
     }
-    return connection;
+    const databaseMatch = [...this.connections.values()].some(
+      (candidate) => typeof candidate.database === 'string'
+        && candidate.database.toLowerCase() === String(name).toLowerCase(),
+    );
+    if (databaseMatch) {
+      throw new AppError(
+        `Unknown database connection "${name}". "${name}" is a configured database name, not a connection name. ${suffix}`,
+        { code: 'CONNECTION_NOT_FOUND' },
+      );
+    }
+    throw new AppError(`Unknown database connection "${name}". ${suffix}`, {
+      code: 'CONNECTION_NOT_FOUND',
+    });
   }
 
   defaultDatabase(name) {
@@ -136,14 +167,18 @@ export class DatabaseManager {
   async listConnectionDetails() {
     const details = [];
     for (const connection of this.connections.values()) {
-      const { databases } = await this.listDatabases(connection.name);
-      details.push({
+      const base = {
         name: connection.name,
         db_type: connection.db_type,
         database: connection.database,
         read_only: connection.read_only,
-        available_databases: databases,
-      });
+      };
+      try {
+        const { databases } = await this.listDatabases(connection.name);
+        details.push({ ...base, available_databases: databases });
+      } catch (error) {
+        details.push({ ...base, available_databases: [], error: errorMessage(error) });
+      }
     }
     return details;
   }
@@ -210,7 +245,11 @@ export class DatabaseManager {
         rowLimit: limit,
       });
     } catch (error) {
-      throw new AppError(`SQL query failed: ${error.message}`, { code: 'QUERY_FAILED', cause: error });
+      const hint = queryErrorHint(error.message);
+      throw new AppError(
+        `SQL query failed: ${error.message}${hint ? ` ${hint}` : ''}`,
+        { code: 'QUERY_FAILED', cause: error },
+      );
     }
     return clampResult({
       columns: result.columns,
