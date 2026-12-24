@@ -1,8 +1,21 @@
 import { AppError, errorMessage } from './errors.js';
 import { DIALECTS } from './dialects/index.js';
 import { assertReadOnlyQuery, columnDescriptors } from './dialects/mssql.js';
+import {
+  RECOVERY_MAX_SIMILAR_OBJECTS,
+  formatColumnRecovery,
+  formatPatternMatches,
+  formatSimilarObjects,
+  rankSimilarNames,
+} from './error-recovery.js';
 
 export { assertReadOnlyQuery };
+
+const RECOVERY_LOOKUP_TIMEOUT_MS = 2000;
+const RECOVERY_OBJECT_LIMIT = 1000;
+const RECOVERY_TABLE_COLUMN_LIMIT = 100;
+const RECOVERY_PATTERN_LIMIT = 20;
+const RECOVERY_MAX_TABLES = 3;
 
 // The cap must measure what the tool actually ships, not an inner slice. `toolResult` serialises the
 // whole result with JSON.stringify(value, null, 2), so the pretty-printed envelope is what counts.
@@ -235,6 +248,61 @@ export class DatabaseManager {
     };
   }
 
+  async #recoverQueryError({ pool, connection, dialect, scope, sqlText, error }) {
+    if (typeof dialect.classifyQueryError !== 'function') return null;
+    const classified = dialect.classifyQueryError(error.message, sqlText);
+    if (!classified) return null;
+    try {
+      const timeout = Number.isFinite(connection.query_timeout_ms)
+        ? Math.min(connection.query_timeout_ms, RECOVERY_LOOKUP_TIMEOUT_MS)
+        : RECOVERY_LOOKUP_TIMEOUT_MS;
+      if (classified.kind === 'invalid_object') {
+        return await this.#recoverInvalidObject({ pool, dialect, scope, classified, timeout });
+      }
+      if (classified.kind === 'invalid_column') {
+        return await this.#recoverInvalidColumn({ pool, dialect, scope, classified, timeout });
+      }
+    } catch {
+      // Recovery is best effort; the original query error is the one the caller must see.
+    }
+    return null;
+  }
+
+  async #recoverInvalidObject({ pool, dialect, scope, classified, timeout }) {
+    const schema = classified.schema || scope.schema;
+    const plan = dialect.objectsPlan({ ...scope, schema }, { limit: RECOVERY_OBJECT_LIMIT });
+    const rows = await dialect.runPlan(pool, plan, { timeout });
+    const names = rows.map((row) => row.object_name);
+    const ranked = rankSimilarNames(classified.table || classified.missing, names, names.length);
+    return formatSimilarObjects(schema, ranked);
+  }
+
+  async #recoverInvalidColumn({ pool, dialect, scope, classified, timeout }) {
+    const groups = [];
+    for (const ref of (classified.tables ?? []).slice(0, RECOVERY_MAX_TABLES)) {
+      const schema = ref.schema || scope.schema;
+      const plan = dialect.catalogPlan(
+        { ...scope, schema },
+        { table: ref.table, limit: RECOVERY_TABLE_COLUMN_LIMIT },
+      );
+      const rows = await dialect.runPlan(pool, plan, { timeout });
+      const columns = rows.map((row) => row.column_name).filter(Boolean);
+      if (columns.length === 0) continue;
+      const objectName = rows.find((row) => row.object_name)?.object_name || ref.table;
+      groups.push({ schema, table: objectName, columns });
+    }
+    if (groups.length > 0) {
+      const suffix = formatColumnRecovery(groups, classified.missing);
+      if (suffix) return suffix;
+    }
+    const plan = dialect.catalogPlan(scope, { pattern: classified.missing, limit: RECOVERY_PATTERN_LIMIT });
+    const rows = await dialect.runPlan(pool, plan, { timeout });
+    const matches = rows
+      .filter((row) => row.column_name && row.object_name)
+      .map((row) => ({ table: row.object_name, column: row.column_name }));
+    return formatPatternMatches(classified.missing, matches);
+  }
+
   async query(connectionName, sqlText, { database, rowLimit } = {}) {
     if (typeof sqlText !== 'string' || sqlText.trim() === '') {
       throw new AppError('SQL query must be a non-empty string.', { code: 'INVALID_QUERY' });
@@ -254,7 +322,15 @@ export class DatabaseManager {
         rowLimit: limit,
       });
     } catch (error) {
-      const hint = queryErrorHint(error.message);
+      const recovery = await this.#recoverQueryError({
+        pool,
+        connection,
+        dialect,
+        scope: dialect.resolveScope(connection, { database }),
+        sqlText,
+        error,
+      });
+      const hint = recovery || queryErrorHint(error.message);
       throw new AppError(
         `SQL query failed: ${error.message}${hint ? ` ${hint}` : ''}`,
         { code: 'QUERY_FAILED', cause: error },

@@ -1,6 +1,6 @@
 import mysql from 'mysql2/promise';
 import { AppError } from '../errors.js';
-import { createReadOnlyGuard } from './syntax.js';
+import { createReadOnlyGuard, extractTableReferences, splitQualifiedName } from './syntax.js';
 
 const IDENTIFIER_PART = /^[A-Za-z_][A-Za-z0-9_$]*$/;
 
@@ -45,6 +45,32 @@ const MYSQL_SYNTAX = Object.freeze({
 });
 
 export const assertReadOnlyQuery = createReadOnlyGuard(MYSQL_SYNTAX);
+
+function extractReferences(sqlText) {
+  return extractTableReferences(sqlText, MYSQL_SYNTAX);
+}
+
+export function classifyQueryError(message, sqlText) {
+  if (typeof message !== 'string') return null;
+  const unknownColumn = /Unknown column '([^']+)'/i.exec(message);
+  if (unknownColumn) {
+    return {
+      kind: 'invalid_column',
+      missing: unknownColumn[1],
+      tables: extractReferences(sqlText),
+    };
+  }
+  const missingTable = /Table '([^']+)' doesn't exist/i.exec(message)
+    ?? /Unknown table '([^']+)'/i.exec(message);
+  if (missingTable) {
+    return {
+      kind: 'invalid_object',
+      missing: missingTable[1],
+      ...splitQualifiedName(missingTable[1]),
+    };
+  }
+  return null;
+}
 
 // mysql2 reports a numeric type id and no name. These are MySQL's own DATA_TYPE spellings; TEXT and
 // ENUM/SET cannot be told apart from BLOB and STRING by id alone, so the broadest name wins.
@@ -190,8 +216,8 @@ async function runQuery(pool, sqlText, { timeout } = {}) {
   return readResult(Array.isArray(rows) ? rows : [], fields);
 }
 
-async function runPlan(pool, { sql: text, values = [] }) {
-  const [rows] = await pool.query({ sql: text, values });
+async function runPlan(pool, { sql: text, values = [] } = {}, { timeout } = {}) {
+  const [rows] = await pool.query({ sql: text, values, timeout });
   return Array.isArray(rows) ? rows : [];
 }
 
@@ -204,19 +230,25 @@ async function listDatabases(pool) {
 
 // Object names only. The column join returns one row per column (129 on `eosys`) to produce 18
 // objects, which is the same cost mistake list_tables was fixed for on SQL Server.
-function objectsPlan(scope) {
-  return {
-    sql: `
+function objectsPlan(scope, { includeMetadata = false, limit } = {}) {
+  const bounded = Number.isInteger(limit) && limit > 0;
+  const limitClause = bounded ? 'LIMIT ?' : '';
+  const values = [scope.schema];
+  if (bounded) values.push(limit);
+  const baseSql = (extraColumns) => `
       SELECT
         t.TABLE_SCHEMA AS schema_name,
         t.TABLE_NAME AS object_name,
-        CASE WHEN t.TABLE_TYPE = 'VIEW' THEN 'VIEW' ELSE 'USER_TABLE' END AS object_type
+        CASE WHEN t.TABLE_TYPE = 'VIEW' THEN 'VIEW' ELSE 'USER_TABLE' END AS object_type${extraColumns}
       FROM information_schema.TABLES t
       WHERE t.TABLE_SCHEMA = ?
         AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
-      ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME;
-    `,
-    values: [scope.schema],
+      ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME${limitClause ? ` ${limitClause}` : ''};
+    `;
+  if (!includeMetadata) return { sql: baseSql(''), values };
+  return {
+    sql: baseSql(',\n        t.TABLE_ROWS AS row_estimate,\n        t.TABLE_COMMENT AS comment'),
+    values,
   };
 }
 
@@ -242,7 +274,9 @@ function summaryPlan(scope) {
   };
 }
 
-function catalogPlan(scope, { table, pattern, tables } = {}) {
+function catalogPlan(scope, { table, pattern, tables, limit } = {}) {
+  const bounded = Number.isInteger(limit) && limit > 0;
+  const limitClause = bounded ? 'LIMIT ?' : '';
   const values = [scope.schema];
   const tableClause = table ? 'AND c.TABLE_NAME = ?' : '';
   if (table) values.push(table);
@@ -252,6 +286,7 @@ function catalogPlan(scope, { table, pattern, tables } = {}) {
     ? `AND c.TABLE_NAME IN (${tables.map(() => '?').join(', ')})`
     : '';
   tables?.forEach((name) => values.push(name));
+  if (bounded) values.push(limit);
   return {
     // KEY_COLUMN_USAGE holds one row per (constraint, column), so a column in two foreign keys
     // would otherwise combine the schema of one with the table and column of another.
@@ -298,7 +333,7 @@ function catalogPlan(scope, { table, pattern, tables } = {}) {
         ${tableClause}
         ${patternClause}
         ${tableFilterClause}
-      ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION;
+      ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION${limitClause ? ` ${limitClause}` : ''};
     `,
     values,
   };
@@ -349,6 +384,8 @@ export function createMysqlDialect({ driver = mysql } = {}) {
     serverDatabase: null,
     quoteIdentifier,
     assertReadOnly: assertReadOnlyQuery,
+    classifyQueryError,
+    extractTableReferences: extractReferences,
     buildPoolConfig,
     createPool: (poolConfig) => driver.createPool(poolConfig),
     // mysql2 replaces a dropped connection on the next query, so a pool never needs discarding.

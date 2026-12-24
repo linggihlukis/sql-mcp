@@ -1,6 +1,6 @@
 import sql from 'mssql';
 import { AppError } from '../errors.js';
-import { createReadOnlyGuard } from './syntax.js';
+import { createReadOnlyGuard, extractTableReferences, splitQualifiedName } from './syntax.js';
 
 const IDENTIFIER_PART = /^[A-Za-z_][A-Za-z0-9_$#@]*$/;
 
@@ -29,6 +29,31 @@ const MSSQL_SYNTAX = Object.freeze({
 });
 
 export const assertReadOnlyQuery = createReadOnlyGuard(MSSQL_SYNTAX);
+
+function extractReferences(sqlText) {
+  return extractTableReferences(sqlText, MSSQL_SYNTAX);
+}
+
+export function classifyQueryError(message, sqlText) {
+  if (typeof message !== 'string') return null;
+  const invalidColumn = /Invalid column name '([^']+)'/i.exec(message);
+  if (invalidColumn) {
+    return {
+      kind: 'invalid_column',
+      missing: invalidColumn[1],
+      tables: extractReferences(sqlText),
+    };
+  }
+  const invalidObject = /Invalid object name '([^']+)'/i.exec(message);
+  if (invalidObject) {
+    return {
+      kind: 'invalid_object',
+      missing: invalidObject[1],
+      ...splitQualifiedName(invalidObject[1]),
+    };
+  }
+  return null;
+}
 
 export function quoteIdentifier(identifier, field = 'identifier') {
   if (typeof identifier !== 'string' || !IDENTIFIER_PART.test(identifier)) {
@@ -145,9 +170,10 @@ async function runQuery(pool, sqlText, { rowLimit } = {}) {
   });
 }
 
-async function runPlan(pool, { sql: text, params = {} }) {
+async function runPlan(pool, { sql: text, params = {} } = {}, { timeout } = {}) {
   const request = pool.request();
   for (const [name, value] of Object.entries(params)) request.input(name, value);
+  if (Number.isFinite(timeout) && timeout > 0) request.timeout = timeout;
   const result = await request.query(text);
   return result.recordset ?? [];
 }
@@ -164,20 +190,50 @@ async function listDatabases(pool) {
 // Object names only. list_tables answers a question about objects, so it must not join columns:
 // the full catalog query returns one row per column (3,622 on Uranus) to produce 178 objects, and
 // it runs two OUTER APPLY blocks that no caller of this query reads.
-function objectsPlan(scope) {
+function objectsPlan(scope, { includeMetadata = false, limit } = {}) {
+  const bounded = Number.isInteger(limit) && limit > 0;
+  const top = bounded ? 'TOP (@limit)' : '';
+  const params = { schema: scope.schema };
+  if (bounded) params.limit = limit;
+  if (!includeMetadata) {
+    return {
+      sql: `
+        SELECT ${top}
+          s.name AS schema_name,
+          o.name AS object_name,
+          o.type_desc AS object_type
+        FROM sys.objects o
+        JOIN sys.schemas s ON s.schema_id = o.schema_id
+        WHERE o.type IN ('U', 'V')
+          AND s.name = @schema
+        ORDER BY s.name, o.name;
+      `,
+      params,
+    };
+  }
   return {
     sql: `
-      SELECT
+      SELECT ${top}
         s.name AS schema_name,
         o.name AS object_name,
-        o.type_desc AS object_type
+        o.type_desc AS object_type,
+        p.row_estimate,
+        ep.value AS comment
       FROM sys.objects o
       JOIN sys.schemas s ON s.schema_id = o.schema_id
+      LEFT JOIN (
+        SELECT object_id, SUM(rows) AS row_estimate
+        FROM sys.partitions
+        WHERE index_id IN (0, 1)
+        GROUP BY object_id
+      ) p ON p.object_id = o.object_id
+      LEFT JOIN sys.extended_properties ep
+        ON ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
       WHERE o.type IN ('U', 'V')
         AND s.name = @schema
       ORDER BY s.name, o.name;
     `,
-    params: { schema: scope.schema },
+    params,
   };
 }
 
@@ -203,7 +259,9 @@ function summaryPlan(scope) {
   };
 }
 
-function catalogPlan(scope, { table, pattern, tables } = {}) {
+function catalogPlan(scope, { table, pattern, tables, limit } = {}) {
+  const bounded = Number.isInteger(limit) && limit > 0;
+  const top = bounded ? 'TOP (@limit)' : '';
   const params = { schema: scope.schema };
   const tableClause = table ? 'AND o.name = @table' : '';
   if (table) params.table = table;
@@ -215,9 +273,10 @@ function catalogPlan(scope, { table, pattern, tables } = {}) {
   tables?.forEach((name, index) => {
     params[`table${index}`] = name;
   });
+  if (bounded) params.limit = limit;
   return {
     sql: `
-      SELECT
+      SELECT ${top}
         s.name AS schema_name,
         o.name AS object_name,
         o.type_desc AS object_type,
@@ -313,6 +372,8 @@ export function createMssqlDialect({ driver = sql } = {}) {
     serverDatabase: 'master',
     quoteIdentifier,
     assertReadOnly: assertReadOnlyQuery,
+    classifyQueryError,
+    extractTableReferences: extractReferences,
     buildPoolConfig,
     createPool: (poolConfig) => new driver.ConnectionPool(poolConfig),
     poolUsable: (pool) => Boolean(pool?.connected),
