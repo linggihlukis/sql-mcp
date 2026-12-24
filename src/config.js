@@ -10,6 +10,21 @@ const DEFAULT_MAX_RESULT_BYTES = 262_144;
 const DEFAULT_DOTENV_FILE = '.env';
 const DEFAULT_QUERY_TIMEOUT_MS = 60_000;
 const DEFAULT_CONNECTION_TIMEOUT_MS = 10_000;
+const TOOL_PROFILES = Object.freeze(['full', 'core']);
+const DEFAULT_TOOL_PROFILE = 'full';
+
+function readToolProfile(env) {
+  const raw = env.SQL_MCP_TOOL_PROFILE;
+  if (raw === undefined || raw === '') return DEFAULT_TOOL_PROFILE;
+  const value = String(raw).trim();
+  if (!TOOL_PROFILES.includes(value)) {
+    throw new AppError(
+      `SQL_MCP_TOOL_PROFILE has unsupported value "${value}"; use ${TOOL_PROFILES.join(' or ')}.`,
+      { code: 'CONFIG_INVALID' },
+    );
+  }
+  return value;
+}
 
 function parseDotEnv(content) {
   const values = {};
@@ -219,6 +234,7 @@ export function loadConfig({ env = process.env } = {}) {
     env.SQL_MCP_DOTENV || path.join(path.dirname(configPath), DEFAULT_DOTENV_FILE),
   );
   const mergedEnv = { ...readDotEnvFile(dotenvPath), ...env };
+  const toolProfile = readToolProfile(mergedEnv);
   const rawConfig = readJsonFile(configPath);
   if (!Array.isArray(rawConfig.connections) || rawConfig.connections.length === 0) {
     throw new AppError('Configuration must contain a non-empty connections array.', {
@@ -243,6 +259,7 @@ export function loadConfig({ env = process.env } = {}) {
     configPath,
     dotenvPath,
     dataDir: path.resolve(mergedEnv.SQL_MCP_DATA_DIR || DEFAULT_DATA_DIR),
+    toolProfile,
     connections,
   };
 }

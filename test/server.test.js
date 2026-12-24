@@ -8,7 +8,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/index.js';
 import { WorkspaceStore } from '../src/workspace-store.js';
 
-function makeContext() {
+function makeContext({ toolProfile } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sql-mcp-server-'));
   const fakeDatabase = {
     listConnectionDetails: async () => [{
@@ -29,6 +29,7 @@ function makeContext() {
     close: async () => {},
   };
   const context = createServer({
+    ...(toolProfile ? { config: { dataDir: directory, toolProfile } } : {}),
     database: fakeDatabase,
     workspace: new WorkspaceStore(directory),
   });
@@ -126,6 +127,30 @@ test('MCP server — tools/list — marks discovery tools read-only and write-ca
     }, name);
   }
   assert.equal(result.tools.some((tool) => 'outputSchema' in tool), false);
+  await client.close();
+  await context.server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test('MCP server — core tool profile — omits the workspace management tools and keeps open_table', async () => {
+  const { context, directory } = makeContext({ toolProfile: 'core' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([context.server.connect(serverTransport), clientTransport.start()]);
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  await client.connect(clientTransport);
+  const result = await client.listTools();
+  const names = result.tools.map((tool) => tool.name).sort();
+  assert.deepEqual(names, [
+    'describe_table',
+    'execute_sql',
+    'get_erd',
+    'get_schema_summary',
+    'list_connections',
+    'list_databases',
+    'list_tables',
+    'open_table',
+    'search_columns',
+  ]);
   await client.close();
   await context.server.close();
   fs.rmSync(directory, { recursive: true, force: true });
