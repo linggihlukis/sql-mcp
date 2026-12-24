@@ -56,11 +56,11 @@ const toolDescriptions = {
   list_tables: 'List all tables and views in a schema.',
   describe_table: 'Get detailed column info: names, types, nullability, primary keys, foreign keys, defaults.',
   execute_sql:
-    'Execute a SQL statement. A read returns columns and rows as JSON with a bounded row limit; a write on a writable connection returns affected_rows, insert_id, and info. Read-only connections reject writes before they reach the server.',
+    'Execute one SQL statement per call; split multiple statements into separate execute_sql calls. A read returns columns and rows as JSON with a bounded row limit; a write on a writable connection returns affected_rows, insert_id, and info. Read-only connections reject writes before they reach the server.',
   search_columns: 'Search for columns across all tables in a schema by name pattern.',
   get_schema_summary: 'Get a lightweight overview of all tables and views in a schema.',
   get_erd: 'Get tables, columns, and foreign-key relationships for a schema.',
-  manage_query_tab: 'Create, open, update, or close a persisted query tab.',
+  manage_query_tab: 'Create, open, update, or close a persisted query tab. When execute is true, the SQL runs through the same single-statement read-only guard as execute_sql.',
   manage_saved_queries: 'Create, list, get, update, or delete persisted saved SQL queries.',
   manage_query_folders: 'List, create, rename, or delete persisted saved-query folders.',
   open_table: 'Return a bounded table preview for a table or view.',
