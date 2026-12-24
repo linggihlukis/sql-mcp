@@ -4,17 +4,19 @@ A local stdio MCP server that gives an MCP client read access to Microsoft SQL S
 Browse connections, databases, tables, and columns, run bounded queries, and keep saved queries and
 tabs in a local workspace.
 
-Both dialects work through the same twelve tools, and one `config.json` can hold connections of
+Both dialects work through the same thirteen tools, and one `config.json` can hold connections of
 either kind side by side. It runs as a child process of your MCP client. There is no HTTP port, no
 bearer token, and no GUI.
 
 ## What you get
 
-- Twelve MCP tools for schema discovery, bounded queries, and a local query workspace, listed under
-  [Tools](#tools).
+- Thirteen MCP tools for schema discovery, bounded queries, execution plans, and a local query
+  workspace, listed under [Tools](#tools). Set `SQL_MCP_TOOL_PROFILE=core` to expose only the
+  database tools plus `open_table`.
 - A read-only guard that rejects a write before it reaches the server, on by default.
 - A row cap on query results and a byte cap on every database tool result, so a wide table cannot
   stall your client.
+- Bounded recovery hints when a query names a missing column or object.
 - A local workspace for saved queries, folders, and tabs, stored as one JSON file.
 
 If you need to write to a database, this server is not the tool for you. A connection can opt into
@@ -315,6 +317,7 @@ bounded, but the two dialects measure it differently.
 | `SQL_MCP_CONFIG` | `./config.json` | Path to the configuration file. |
 | `SQL_MCP_DATA_DIR` | `./data` | Where saved queries, folders, and tabs persist. |
 | `SQL_MCP_DOTENV` | `.env` beside `config.json` | Path to the dotenv file. |
+| `SQL_MCP_TOOL_PROFILE` | `full` | `full` exposes all thirteen tools; `core` omits the three `manage_*` workspace tools and keeps the database tools plus `open_table`. Any other value fails at startup. |
 
 Defaults resolve against the process working directory, so set `SQL_MCP_CONFIG` to an absolute path
 when the client does not launch the server from the repository root.
@@ -330,7 +333,7 @@ if the read-only guard has a bug. Do not use `sa`.
 
 ## Tools
 
-The server provides twelve tools.
+The server provides thirteen tools.
 
 | Tool | Purpose |
 | --- | --- |
@@ -339,6 +342,7 @@ The server provides twelve tools.
 | `list_tables` | List tables and views in a schema. |
 | `describe_table` | Column names, types, nullability, keys, and defaults. |
 | `execute_sql` | Run a SQL statement; reads return bounded rows, writes return affected rows. |
+| `explain_query` | Return a read-only execution plan for one SQL statement. |
 | `search_columns` | Find columns by name substring across a schema. |
 | `get_schema_summary` | Every table in a schema with its column count. |
 | `get_erd` | Tables, columns, and foreign-key relationships. |
@@ -346,6 +350,15 @@ The server provides twelve tools.
 | `manage_saved_queries` | Create, list, get, update, or delete saved queries. |
 | `manage_query_folders` | Create, rename, delete, or list folders. |
 | `manage_query_tab` | Create, open, update, or close editor tabs. |
+
+Set `SQL_MCP_TOOL_PROFILE=core` to omit `manage_query_tab`, `manage_saved_queries`, and
+`manage_query_folders`; the database tools and `open_table` stay available. The default `full`
+profile keeps the complete set. An unsupported value fails at startup instead of silently choosing a
+profile.
+
+Every tool advertises MCP annotations in `tools/list`. The discovery tools and `explain_query` are
+marked read-only, while `execute_sql` and the three `manage_*` tools carry conservative write-capable
+hints because their behavior depends on the connection or local state.
 
 Every tool except `list_connections` takes `connection`, a connection name from `config.json`, not a
 database name, unless the action works from an id alone. The schema tools also take an optional
@@ -362,13 +375,17 @@ message, and the other connections are listed normally.
 
 `list_databases` returns `current` and `databases`.
 
-`list_tables` returns a bare array of `{ name, type }`, where `type` is `table` or `view`. When the
-result is cut by the byte cap, it returns an object with `items`, `total_count`, and
-`truncated: true` instead, so a partial list cannot be mistaken for a complete one.
+`list_tables` returns a bare array of `{ name, type }`, where `type` is `table` or `view`. Set
+`include_metadata: true` to add `row_estimate` and `comment` to each entry; the default shape is
+unchanged. When the result is cut by the byte cap, it returns an object with `items`,
+`total_count`, and `truncated: true` instead, so a partial list cannot be mistaken for a complete
+one.
 
 `describe_table` takes `table` and returns `schema`, `table`, and `columns`. Each column has `name`,
-`type`, `nullable`, `primary_key`, and `default` when the column has one. A table that does not
-exist returns an error rather than an empty list.
+`type`, `nullable`, `primary_key`, and `default` when the column has one. Set
+`include_metadata: true` to add per-column `identity`, `computed`, and `comment` fields plus
+`indexes`, `constraints`, `row_estimate`, and `comment` for the table; the default shape is
+unchanged. A table that does not exist returns an error rather than an empty list.
 
 `search_columns` takes `pattern`, a substring matched with `LIKE %pattern%`, and returns `count` and
 `matches`. Each match has `column`, `table`, `type`, `nullable`, and `primary_key`.
@@ -405,6 +422,30 @@ auto-increment value the statement generated, or `0`. `info` carries the driver'
 A stored procedure called with `CALL` can return several result sets. The server returns the last
 set that carries rows, plus the affected-row count from the trailing status packet. It does not
 return every set.
+
+When a statement fails because a column or object name does not exist, the server makes a bounded,
+best-effort catalog lookup before building the error. A bad column reports the available columns
+for up to three referenced tables, with similar names first, and falls back to a name pattern search
+when no table resolves. A bad object reports up to ten similarly named tables or views in the
+schema. The recovery suffix is capped near 1500 bytes and never masks the original error; if the
+lookup fails, the error keeps the general hint.
+
+### `explain_query`
+
+`explain_query` takes `sql`, an optional `database`, and an optional `format` of `summary` (default)
+or `raw`. It never executes the statement: it runs the dialect's read-only guard first, even on a
+writable connection, so a write is refused with a read-only error before any plan session opens.
+
+On SQL Server it opens a dedicated single-connection plan session, runs `SET SHOWPLAN_XML ON`,
+executes the statement to obtain the XML plan, and always attempts `SET SHOWPLAN_XML OFF` before
+closing that session. The login needs `SHOWPLAN` permission on the database. Without it the call
+fails with `EXPLAIN_FAILED` and a message naming the grant. `summary` returns `estimated_cost`, up to
+five `top_operations` ranked by subtree cost, `missing_indexes`, and `warnings`. `raw` returns the
+plan XML; a raw plan over `max_result_bytes` fails closed with the bounded notice instead of
+truncating the XML.
+
+On MySQL it runs `EXPLAIN <sql>` on the pooled connection and returns the engine's rows as
+`operations` for either format.
 
 ### Workspace tools
 
@@ -522,8 +563,10 @@ stdio handshake, so the suite needs permission to start child processes. A sandb
 
 `npm run lint` syntax-checks every file under `src/`. It exits non-zero if any file fails to parse.
 
-`check-result-caps.mjs` drives the nine database-facing tools through a fake pool and proves each
-result stays within `max_result_bytes`. It needs no database.
+`check-result-caps.mjs` drives the database-facing tools through a fake pool, including
+`get_schema_summary`, the `include_metadata` variants, and `explain_query`, and proves each result
+stays within `max_result_bytes`. The raw plan case must fail closed with the bounded notice. It needs
+no database.
 
 `check-safety-gaps.mjs` proves three properties. `read_only` defaults to `true`, a result is bounded
 in bytes and not only in rows, and closing stdin exits the process. It reads `config.json`, so
@@ -539,8 +582,9 @@ node scripts/bench-list-tables.mjs
 
 `src/index.js` registers the tools and owns process lifecycle. `src/config.js` validates
 `config.json`, `.env`, and defaults. `src/database.js` owns pools, the row and byte caps, and the
-guard call. `src/dialects/` holds one module per `db_type` plus `syntax.js`, the shared read-only
-scanner. `src/tools/` holds the handlers, their zod schemas, and `tool-result.js`.
+guard call. `src/error-recovery.js` ranks similar names and formats bounded recovery hints.
+`src/dialects/` holds one module per `db_type` plus `syntax.js`, the shared read-only scanner and
+table-reference extractor. `src/tools/` holds the handlers, their zod schemas, and `tool-result.js`.
 `src/workspace-store.js` persists saved queries and tabs as one JSON file.
 
 `test/` mirrors those modules and needs no database.

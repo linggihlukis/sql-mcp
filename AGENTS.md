@@ -1,6 +1,6 @@
 # AGENTS.md
 
-A stdio MCP server giving an MCP client read access to SQL Server and MySQL. 12 tools, one
+A stdio MCP server giving an MCP client read access to SQL Server and MySQL. 13 tools, one
 `config.json`, no port and no GUI. `README.md` is the user manual; this is the short version for an
 agent changing the code.
 
@@ -28,9 +28,10 @@ There is no TypeScript, no build step, and no CI config. Those commands are the 
 
 `src/index.js` registers the tools and owns process lifecycle. `src/config.js` validates
 `config.json`, `.env`, and defaults. `src/database.js` owns pools, the row and byte caps, and the
-guard call. `src/dialects/` holds one module per `db_type` plus `syntax.js`, the shared read-only
-scanner. `src/tools/` holds the handlers, their zod schemas, and `tool-result.js`.
-`src/workspace-store.js` persists saved queries and tabs as one JSON file.
+guard call. `src/error-recovery.js` ranks similar names and formats bounded query-error recovery
+hints. `src/dialects/` holds one module per `db_type` plus `syntax.js`, the shared read-only
+scanner and table-reference extractor. `src/tools/` holds the handlers, their zod schemas, and
+`tool-result.js`. `src/workspace-store.js` persists saved queries and tabs as one JSON file.
 
 `test/` mirrors those modules and needs no database. `.agents/skills/verify-sql-mcp/` drives the
 real server with an MCP client; read its `SKILL.md` before pointing anything at a live instance.
@@ -42,9 +43,10 @@ descriptor. Nothing in `src/tools/` names a dialect.
 
 Credentials are named indirectly through `username_env` and `password_env`. A password variable that
 is unset at all is an error; an empty value is accepted for MySQL. `SQL_MCP_CONFIG` defaults to
-`./config.json` and `SQL_MCP_DATA_DIR` to `./data`, both resolved against the working directory. The
-server connects lazily on the first database tool call, so a clean startup proves nothing about
-credentials.
+`./config.json` and `SQL_MCP_DATA_DIR` to `./data`, both resolved against the working directory.
+`SQL_MCP_TOOL_PROFILE` defaults to `full` and accepts `core` to omit the three `manage_*` workspace
+tools. The server connects lazily on the first database tool call, so a clean startup proves
+nothing about credentials.
 
 ## Invariants and traps
 
@@ -56,7 +58,8 @@ record list named, or an oversized result is replaced by a notice instead of tru
 `read_only` defaults to `true` and must be a real boolean. The guard rejects a statement before a
 pool opens, so a write that reaches the driver is already a bug. It is a lexer, not a regex, and each
 dialect supplies its own banned words and sequences, so a new lexical rule belongs in the dialect's
-syntax descriptor and never in the shared scanner.
+syntax descriptor and never in the shared scanner. `explain_query` always runs the guard, even on a
+writable connection, and opens its SQL Server plan session only after the guard accepts the SQL.
 
 Nothing may write to stdout. stdout carries JSON-RPC only and diagnostics go to stderr, and a test
 checks this against a real subprocess. `npm run lint` checks syntax only, so nothing enforces
