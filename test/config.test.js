@@ -203,3 +203,38 @@ test('loadConfig — duplicate connection names — rejects ambiguous configurat
   );
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+function profileConfig() {
+  return temporaryConfig({
+    connections: [{
+      name: 'local',
+      host: '127.0.0.1',
+      database: 'master',
+      username: 'reader',
+      password: 'secret',
+    }],
+  });
+}
+
+test('loadConfig — tool profile — defaults to full and accepts core', () => {
+  const { directory, filePath } = profileConfig();
+  const defaultConfig = loadConfig({ env: { SQL_MCP_CONFIG: filePath } });
+  assert.equal(defaultConfig.toolProfile, 'full');
+  const coreConfig = loadConfig({
+    env: { SQL_MCP_CONFIG: filePath, SQL_MCP_TOOL_PROFILE: 'core' },
+  });
+  assert.equal(coreConfig.toolProfile, 'core');
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test('loadConfig — tool profile — rejects an unknown value and names the variable and choices', () => {
+  const { directory, filePath } = profileConfig();
+  assert.throws(
+    () => loadConfig({ env: { SQL_MCP_CONFIG: filePath, SQL_MCP_TOOL_PROFILE: 'tiny' } }),
+    (error) => error.code === 'CONFIG_INVALID'
+      && error.message.includes('SQL_MCP_TOOL_PROFILE')
+      && error.message.includes('"tiny"')
+      && error.message.includes('full or core'),
+  );
+  fs.rmSync(directory, { recursive: true, force: true });
+});

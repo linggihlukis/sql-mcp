@@ -100,15 +100,27 @@ const toolDescriptions = {
   open_table: 'Return a bounded table preview for a table or view.',
 };
 
+const CORE_EXCLUDED_TOOLS = new Set([
+  'manage_query_tab',
+  'manage_saved_queries',
+  'manage_query_folders',
+]);
+
 export function createServer({ config, database, workspace } = {}) {
   const resolvedConfig = config || (database && workspace ? { dataDir: process.cwd() } : loadConfig());
+  const toolProfile = resolvedConfig.toolProfile || 'full';
   const databaseManager = database || new DatabaseManager(resolvedConfig);
   const workspaceStore = workspace || new WorkspaceStore(resolvedConfig.dataDir);
   const server = new McpServer(SERVER_INFO, { capabilities: { tools: {} } });
-  const handlers = {
+  const allHandlers = {
     ...createDatabaseTools({ database: databaseManager }),
     ...createWorkspaceTools({ database: databaseManager, workspace: workspaceStore }),
   };
+  const handlers = toolProfile === 'core'
+    ? Object.fromEntries(
+      Object.entries(allHandlers).filter(([name]) => !CORE_EXCLUDED_TOOLS.has(name)),
+    )
+    : allHandlers;
   registerTools(server, handlers);
   return { server, database: databaseManager, workspace: workspaceStore };
 }
