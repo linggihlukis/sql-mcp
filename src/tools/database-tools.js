@@ -105,30 +105,23 @@ export function createDatabaseTools({ database }) {
     },
 
     get_schema_summary: async ({ connection, database: databaseName, schema }) => {
-      const { schema: effectiveSchema, rows } = await database.describeCatalog({
+      const { schema: effectiveSchema, rows } = await database.summarizeSchema({
         connection,
         database: databaseName,
         schema,
       });
-      const tables = new Map();
-      for (const row of rows) {
-        const key = `${row.schema_name}.${row.object_name}`;
-        const current = tables.get(key) || {
-          name: row.object_name,
-          type: row.object_type === 'VIEW' ? 'view' : 'table',
-          column_count: 0,
-        };
-        if (row.column_name) current.column_count += 1;
-        tables.set(key, current);
-      }
-      const entries = [...tables.values()];
+      const tables = rows.map((row) => ({
+        name: row.object_name,
+        type: row.object_type === 'VIEW' ? 'view' : 'table',
+        column_count: Number(row.column_count),
+      }));
       return listResult({
-        list: entries,
+        list: tables,
         maxBytes: maxBytesFor(database, connection),
         build: (kept, marker) => ({
           schema: effectiveSchema,
           tables: kept,
-          total_tables: entries.length,
+          total_tables: tables.length,
           ...marker,
         }),
       });

@@ -127,6 +127,15 @@ test('mysql objects — list_tables — asks for objects, never for columns', ()
   assert.doesNotMatch(plan.sql, /KEY_COLUMN_USAGE/);
 });
 
+test('mysql summary — get_schema_summary — groups columns per object in one query', () => {
+  const dialect = createMysqlDialect();
+  const plan = dialect.summaryPlan({ schema: 'eosys' });
+  assert.deepEqual(plan.values, ['eosys']);
+  assert.match(plan.sql, /COUNT\(c\.COLUMN_NAME\) AS column_count/);
+  assert.match(plan.sql, /LEFT JOIN information_schema\.COLUMNS c/);
+  assert.match(plan.sql, /GROUP BY t\.TABLE_SCHEMA, t\.TABLE_NAME, t\.TABLE_TYPE/);
+});
+
 test('mysql catalog — mapping — turns YES/NO and 1/0 into real booleans', () => {
   const dialect = createMysqlDialect();
   const [row] = dialect.mapCatalogRows([{

@@ -54,8 +54,18 @@ function catalogRows() {
   return rows;
 }
 
+function summaryRows() {
+  return Array.from({ length: OBJECTS }, (_, object) => ({
+    schema_name: 'dbo',
+    object_name: `TABLE_${String(object).padStart(3, '0')}`,
+    object_type: 'USER_TABLE',
+    column_count: COLUMNS_PER_OBJECT,
+  }));
+}
+
 function fakeDatabase() {
   const rows = catalogRows();
+  const summaries = summaryRows();
   const names = Object.keys(rows[0]);
   const descriptors = names.map((name) => ({ name, nullable: true, type: { declaration: 'nvarchar' } }));
   const descriptorMap = Object.fromEntries(descriptors.map((descriptor) => [descriptor.name, descriptor]));
@@ -77,13 +87,17 @@ function fakeDatabase() {
 
     query(text) {
       // list_connections and list_databases read sys.databases; keep that realistic, or the pin
-      // measures a payload no real server produces.
+      // measures a payload no real server produces. get_schema_summary asks for one row per object
+      // with a column count, not one row per column.
       const isDatabases = /sys\.databases/i.test(text);
+      const isSummary = /AS column_count/i.test(text);
       const selected = isDatabases
         ? databaseNames.map((name) => ({ name }))
-        : this.inputs.table
-          ? rows.filter((row) => row.object_name === this.inputs.table)
-          : rows;
+        : isSummary
+          ? summaries
+          : this.inputs.table
+            ? rows.filter((row) => row.object_name === this.inputs.table)
+            : rows;
       const top = /TOP\s*\(\s*(\d+)\s*\)/i.exec(text);
       const kept = top ? selected.slice(0, Number(top[1])) : selected;
       const columns = isDatabases ? databaseDescriptors : descriptors;

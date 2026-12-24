@@ -220,6 +220,28 @@ function objectsPlan(scope) {
   };
 }
 
+// One row per object. get_schema_summary used to read the full column catalog and group it in JS,
+// which sent one row per column to produce one entry per object.
+function summaryPlan(scope) {
+  return {
+    sql: `
+      SELECT
+        t.TABLE_SCHEMA AS schema_name,
+        t.TABLE_NAME AS object_name,
+        CASE WHEN t.TABLE_TYPE = 'VIEW' THEN 'VIEW' ELSE 'USER_TABLE' END AS object_type,
+        COUNT(c.COLUMN_NAME) AS column_count
+      FROM information_schema.TABLES t
+      LEFT JOIN information_schema.COLUMNS c
+        ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME
+      WHERE t.TABLE_SCHEMA = ?
+        AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+      GROUP BY t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE
+      ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME;
+    `,
+    values: [scope.schema],
+  };
+}
+
 function catalogPlan(scope, { table, pattern, tables } = {}) {
   const values = [scope.schema];
   const tableClause = table ? 'AND c.TABLE_NAME = ?' : '';
@@ -339,6 +361,7 @@ export function createMysqlDialect({ driver = mysql } = {}) {
     runPlan,
     listDatabases,
     objectsPlan,
+    summaryPlan,
     catalogPlan,
     previewPlan,
     mapCatalogRows,
