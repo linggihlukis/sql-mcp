@@ -53,8 +53,8 @@ function schemasForTool(name) {
 const toolDescriptions = {
   list_connections: 'List all configured database connections with their available databases.',
   list_databases: 'List all databases available on a connection.',
-  list_tables: 'List all tables and views in a schema.',
-  describe_table: 'Get detailed column info: names, types, nullability, primary keys, foreign keys, defaults.',
+  list_tables: 'List all tables and views in a schema. Set include_metadata true for row estimates and table comments.',
+  describe_table: 'Get detailed column info: names, types, nullability, primary keys, foreign keys, defaults. Set include_metadata true for indexes, constraints, identity/computed columns, comments, and row estimates.',
   execute_sql:
     'Execute one SQL statement per call; split multiple statements into separate execute_sql calls. A read returns columns and rows as JSON with a bounded row limit; a write on a writable connection returns affected_rows, insert_id, and info. Read-only connections reject writes before they reach the server.',
   search_columns: 'Search for columns across all tables in a schema by name pattern.',

@@ -178,6 +178,14 @@ async function runPlan(pool, { sql: text, params = {} } = {}, { timeout } = {}) 
   return result.recordset ?? [];
 }
 
+async function runPlanSets(pool, { sql: text, params = {} } = {}, { timeout } = {}) {
+  const request = pool.request();
+  for (const [name, value] of Object.entries(params)) request.input(name, value);
+  if (Number.isFinite(timeout) && timeout > 0) request.timeout = timeout;
+  const result = await request.query(text);
+  return result.recordsets ?? (result.recordset ? [result.recordset] : []);
+}
+
 async function listDatabases(pool) {
   const result = await pool.request().query(`
         SELECT name
@@ -351,6 +359,179 @@ function mapCatalogRows(rows) {
   }));
 }
 
+async function describeTableMetadata(pool, scope, table) {
+  const sets = await runPlanSets(pool, {
+    sql: `
+      SELECT
+        c.column_id,
+        c.name AS column_name,
+        ty.name AS data_type,
+        c.max_length,
+        c.is_nullable,
+        dc.definition AS default_definition,
+        c.is_identity,
+        c.is_computed,
+        CAST(CASE WHEN EXISTS (
+          SELECT 1 FROM sys.indexes i
+          JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+          WHERE i.object_id = o.object_id AND i.is_primary_key = 1 AND ic.column_id = c.column_id
+        ) THEN 1 ELSE 0 END AS bit) AS is_primary_key,
+        cep.value AS comment
+      FROM sys.objects o
+      JOIN sys.schemas s ON s.schema_id = o.schema_id
+      JOIN sys.columns c ON c.object_id = o.object_id
+      LEFT JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+      LEFT JOIN sys.default_constraints dc ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id
+      LEFT JOIN sys.extended_properties cep
+        ON cep.class = 1 AND cep.major_id = c.object_id AND cep.minor_id = c.column_id AND cep.name = 'MS_Description'
+      WHERE o.type IN ('U', 'V') AND s.name = @schema AND o.name = @table
+      ORDER BY c.column_id;
+
+      SELECT
+        i.name AS index_name,
+        i.type_desc AS index_type,
+        i.is_unique,
+        i.is_primary_key,
+        i.is_unique_constraint,
+        i.filter_definition,
+        c.name AS column_name,
+        ic.is_included_column,
+        ic.key_ordinal,
+        ic.index_column_id
+      FROM sys.indexes i
+      JOIN sys.objects o ON o.object_id = i.object_id
+      JOIN sys.schemas s ON s.schema_id = o.schema_id
+      JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+      JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+      WHERE s.name = @schema AND o.name = @table AND i.index_id > 0 AND i.name IS NOT NULL
+      ORDER BY i.index_id, ic.is_included_column, ic.key_ordinal, ic.index_column_id;
+
+      SELECT
+        kc.name AS constraint_name,
+        kc.type_desc AS constraint_type,
+        c.name AS column_name,
+        ic.key_ordinal
+      FROM sys.key_constraints kc
+      JOIN sys.objects o ON o.object_id = kc.parent_object_id
+      JOIN sys.schemas s ON s.schema_id = o.schema_id
+      JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id
+      JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+      WHERE s.name = @schema AND o.name = @table
+      ORDER BY kc.name, ic.key_ordinal;
+
+      SELECT
+        cc.name AS constraint_name,
+        cc.definition
+      FROM sys.check_constraints cc
+      JOIN sys.objects o ON o.object_id = cc.parent_object_id
+      JOIN sys.schemas s ON s.schema_id = o.schema_id
+      WHERE s.name = @schema AND o.name = @table
+      ORDER BY cc.name;
+
+      SELECT
+        fk.name AS constraint_name,
+        pc.name AS column_name,
+        rs.name AS referenced_schema,
+        ro.name AS referenced_table,
+        rc.name AS referenced_column,
+        fkc.constraint_column_id
+      FROM sys.foreign_keys fk
+      JOIN sys.objects o ON o.object_id = fk.parent_object_id
+      JOIN sys.schemas s ON s.schema_id = o.schema_id
+      JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+      JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
+      JOIN sys.objects ro ON ro.object_id = fkc.referenced_object_id
+      JOIN sys.schemas rs ON rs.schema_id = ro.schema_id
+      JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
+      WHERE s.name = @schema AND o.name = @table
+      ORDER BY fk.name, fkc.constraint_column_id;
+
+      SELECT
+        o.name AS table_name,
+        o.type_desc AS object_type,
+        p.row_estimate,
+        ep.value AS comment
+      FROM sys.objects o
+      JOIN sys.schemas s ON s.schema_id = o.schema_id
+      LEFT JOIN (
+        SELECT object_id, SUM(rows) AS row_estimate
+        FROM sys.partitions
+        WHERE index_id IN (0, 1)
+        GROUP BY object_id
+      ) p ON p.object_id = o.object_id
+      LEFT JOIN sys.extended_properties ep
+        ON ep.class = 1 AND ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.name = 'MS_Description'
+      WHERE o.type IN ('U', 'V') AND s.name = @schema AND o.name = @table;
+    `,
+    params: { schema: scope.schema, table },
+  });
+  const [columns, indexRows, keyRows, checkRows, foreignKeyRows, tableRows] = sets;
+  const indexes = new Map();
+  for (const row of indexRows ?? []) {
+    const index = indexes.get(row.index_name) || {
+      name: row.index_name,
+      type: String(row.index_type || 'unknown').toLowerCase(),
+      unique: Boolean(row.is_unique),
+      primary_key: Boolean(row.is_primary_key),
+      unique_constraint: Boolean(row.is_unique_constraint),
+      ...(row.filter_definition ? { filter: row.filter_definition } : {}),
+      key_columns: [],
+      included_columns: [],
+    };
+    if (row.is_included_column) index.included_columns.push(row.column_name);
+    else index.key_columns.push(row.column_name);
+    indexes.set(row.index_name, index);
+  }
+  const constraints = [];
+  const keyConstraints = new Map();
+  for (const row of keyRows ?? []) {
+    const constraint = keyConstraints.get(row.constraint_name) || {
+      name: row.constraint_name,
+      type: String(row.constraint_type || '').toLowerCase().includes('primary') ? 'primary_key' : 'unique',
+      columns: [],
+    };
+    constraint.columns.push(row.column_name);
+    keyConstraints.set(row.constraint_name, constraint);
+  }
+  constraints.push(...keyConstraints.values());
+  for (const row of checkRows ?? []) {
+    constraints.push({ name: row.constraint_name, type: 'check', definition: row.definition });
+  }
+  const foreignKeys = new Map();
+  for (const row of foreignKeyRows ?? []) {
+    const constraint = foreignKeys.get(row.constraint_name) || {
+      name: row.constraint_name,
+      type: 'foreign_key',
+      columns: [],
+    };
+    constraint.columns.push({
+      column: row.column_name,
+      referenced_schema: row.referenced_schema,
+      referenced_table: row.referenced_table,
+      referenced_column: row.referenced_column,
+    });
+    foreignKeys.set(row.constraint_name, constraint);
+  }
+  constraints.push(...foreignKeys.values());
+  const tableRow = (tableRows ?? [])[0] ?? {};
+  return {
+    columns: (columns ?? []).map((row) => ({
+      name: row.column_name,
+      nullable: Boolean(row.is_nullable),
+      primary_key: Boolean(row.is_primary_key),
+      type: String(row.data_type || 'unknown').toLowerCase(),
+      ...(row.default_definition ? { default: row.default_definition } : {}),
+      identity: Boolean(row.is_identity),
+      computed: Boolean(row.is_computed),
+      ...(row.comment ? { comment: row.comment } : {}),
+    })),
+    indexes: [...indexes.values()],
+    constraints,
+    row_estimate: tableRow.row_estimate == null ? null : Number(tableRow.row_estimate),
+    comment: tableRow.comment ?? null,
+  };
+}
+
 // SQL Server has two namespace levels, so `database` and `schema` are different things and both
 // are used. A database on its own still needs a schema to read from, and the default is the one
 // SQL Server itself uses.
@@ -381,12 +562,14 @@ export function createMssqlDialect({ driver = sql } = {}) {
     closePool: (pool) => pool.close(),
     runQuery,
     runPlan,
+    runPlanSets,
     listDatabases,
     objectsPlan,
     summaryPlan,
     catalogPlan,
     previewPlan,
     mapCatalogRows,
+    describeTableMetadata,
     resolveScope,
     defaultSchema,
   };

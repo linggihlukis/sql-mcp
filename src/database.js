@@ -203,18 +203,24 @@ export class DatabaseManager {
     return { current: this.defaultDatabase(name), databases: await dialect.listDatabases(pool) };
   }
 
-  async listObjects({ connection: connectionName, database, schema }) {
+  async listObjects({ connection: connectionName, database, schema, includeMetadata = false }) {
     const connection = this.getConnection(connectionName);
     const dialect = this.#dialectFor(connection);
     const scope = dialect.resolveScope(connection, { database, schema });
     const pool = await this.#poolFor(connection, scope.database);
-    const rows = await dialect.runPlan(pool, dialect.objectsPlan(scope));
+    const rows = await dialect.runPlan(pool, dialect.objectsPlan(scope, { includeMetadata }));
     return {
       schema: scope.schema,
       objects: rows.map((row) => ({
         schema_name: row.schema_name,
         object_name: row.object_name,
         object_type: row.object_type,
+        ...(includeMetadata
+          ? {
+            row_estimate: row.row_estimate == null ? null : Number(row.row_estimate),
+            comment: row.comment ?? null,
+          }
+          : {}),
       })),
     };
   }
@@ -226,6 +232,15 @@ export class DatabaseManager {
     const pool = await this.#poolFor(connection, scope.database);
     const rows = await dialect.runPlan(pool, dialect.summaryPlan(scope));
     return { schema: scope.schema, rows };
+  }
+
+  async describeTableDetails({ connection: connectionName, database, schema, table }) {
+    const connection = this.getConnection(connectionName);
+    const dialect = this.#dialectFor(connection);
+    const scope = dialect.resolveScope(connection, { database, schema });
+    const pool = await this.#poolFor(connection, scope.database);
+    const details = await dialect.describeTableMetadata(pool, scope, table);
+    return { schema: scope.schema, ...details };
   }
 
   async describeCatalog({ connection: connectionName, database, schema, table, pattern, tables }) {

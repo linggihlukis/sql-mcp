@@ -35,11 +35,19 @@ export function createDatabaseTools({ database }) {
       });
     },
 
-    list_tables: async ({ connection, database: databaseName, schema }) => {
-      const { objects } = await database.listObjects({ connection, database: databaseName, schema });
+    list_tables: async ({ connection, database: databaseName, schema, include_metadata: includeMetadata }) => {
+      const { objects } = await database.listObjects({
+        connection,
+        database: databaseName,
+        schema,
+        includeMetadata: Boolean(includeMetadata),
+      });
       const items = objects.map((object) => ({
         name: object.object_name,
         type: object.object_type === 'VIEW' ? 'view' : 'table',
+        ...(includeMetadata
+          ? { row_estimate: object.row_estimate, comment: object.comment }
+          : {}),
       }));
       // The complete list stays a bare array, which is the shape callers already depend on. A
       // partial list becomes an object carrying the marker, so the two cases cannot be confused.
@@ -50,7 +58,35 @@ export function createDatabaseTools({ database }) {
       });
     },
 
-    describe_table: async ({ connection, database: databaseName, schema, table }) => {
+    describe_table: async ({ connection, database: databaseName, schema, table, include_metadata: includeMetadata }) => {
+      if (includeMetadata) {
+        const details = await database.describeTableDetails({
+          connection,
+          database: databaseName,
+          schema,
+          table,
+        });
+        if (details.columns.length === 0) {
+          throw new AppError(
+            `Table or view "${details.schema}.${table}" was not found. Use list_tables or get_schema_summary to see tables and views for this connection and database.`,
+            { code: 'TABLE_NOT_FOUND' },
+          );
+        }
+        return listResult({
+          list: details.columns,
+          maxBytes: maxBytesFor(database, connection),
+          build: (kept, marker) => ({
+            schema: details.schema,
+            table,
+            columns: kept,
+            indexes: details.indexes,
+            constraints: details.constraints,
+            row_estimate: details.row_estimate,
+            comment: details.comment,
+            ...marker,
+          }),
+        });
+      }
       const { schema: effectiveSchema, rows } = await database.describeCatalog({
         connection,
         database: databaseName,
