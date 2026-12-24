@@ -134,3 +134,32 @@ test('database tools — list_tables — asks the server for objects, not for co
   assert.doesNotMatch(statements[0], /sys\.columns/);
   assert.doesNotMatch(statements[0], /OUTER APPLY/);
 });
+
+test('mssql summary — get_schema_summary — groups columns per object in one query', () => {
+  const dialect = createMssqlDialect();
+  const plan = dialect.summaryPlan({ schema: 'dbo' });
+  assert.deepEqual(plan.params, { schema: 'dbo' });
+  assert.match(plan.sql, /COUNT\(c\.column_id\) AS column_count/);
+  assert.match(plan.sql, /LEFT JOIN sys\.columns c/);
+  assert.match(plan.sql, /GROUP BY s\.name, o\.name, o\.type_desc/);
+});
+
+test('database tools — get_schema_summary — keeps the DB Atelier shape from per-object rows', async () => {
+  const database = fakeDatabase([
+    { schema_name: 'dbo', object_name: 'Users', object_type: 'USER_TABLE', column_count: 3 },
+    { schema_name: 'dbo', object_name: 'ActiveUsers', object_type: 'VIEW', column_count: 2 },
+  ]);
+  const tools = createDatabaseTools({ database });
+  const value = JSON.parse((await tools.get_schema_summary({ connection: 'local' })).content[0].text);
+  assert.deepEqual(value, {
+    schema: 'dbo',
+    tables: [
+      { name: 'Users', type: 'table', column_count: 3 },
+      { name: 'ActiveUsers', type: 'view', column_count: 2 },
+    ],
+    total_tables: 2,
+  });
+  const statements = database.calls.filter(([kind]) => kind === 'query').map(([, text]) => text);
+  assert.equal(statements.length, 1);
+  assert.match(statements[0], /AS column_count/);
+});

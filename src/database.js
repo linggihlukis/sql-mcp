@@ -206,6 +206,15 @@ export class DatabaseManager {
     };
   }
 
+  async summarizeSchema({ connection: connectionName, database, schema }) {
+    const connection = this.getConnection(connectionName);
+    const dialect = this.#dialectFor(connection);
+    const scope = dialect.resolveScope(connection, { database, schema });
+    const pool = await this.#poolFor(connection, scope.database);
+    const rows = await dialect.runPlan(pool, dialect.summaryPlan(scope));
+    return { schema: scope.schema, rows };
+  }
+
   async describeCatalog({ connection: connectionName, database, schema, table, pattern, tables }) {
     const connection = this.getConnection(connectionName);
     const dialect = this.#dialectFor(connection);
