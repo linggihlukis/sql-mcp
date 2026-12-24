@@ -89,6 +89,48 @@ test('MCP server — tools/list — states the one-statement-per-call rule in to
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
+test('MCP server — tools/list — marks discovery tools read-only and write-capable tools conservative', async () => {
+  const { context, directory } = makeContext();
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([context.server.connect(serverTransport), clientTransport.start()]);
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  await client.connect(clientTransport);
+  const result = await client.listTools();
+  const readOnly = [
+    'list_connections',
+    'list_databases',
+    'list_tables',
+    'describe_table',
+    'search_columns',
+    'get_schema_summary',
+    'get_erd',
+    'open_table',
+  ];
+  const writable = ['execute_sql', 'manage_query_tab', 'manage_saved_queries', 'manage_query_folders'];
+  for (const name of readOnly) {
+    const tool = result.tools.find((entry) => entry.name === name);
+    assert.deepEqual(tool.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    }, name);
+  }
+  for (const name of writable) {
+    const tool = result.tools.find((entry) => entry.name === name);
+    assert.deepEqual(tool.annotations, {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    }, name);
+  }
+  assert.equal(result.tools.some((tool) => 'outputSchema' in tool), false);
+  await client.close();
+  await context.server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
 test('MCP server — list_connections — returns JSON text compatible with DB Atelier', async () => {
   const { context, directory } = makeContext();
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
