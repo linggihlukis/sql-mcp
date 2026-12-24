@@ -366,6 +366,161 @@ function mapCatalogRows(rows) {
   }));
 }
 
+async function describeTableMetadata(pool, scope, table) {
+  const columns = await runPlan(pool, {
+    sql: `
+      SELECT
+        c.COLUMN_NAME AS column_name,
+        c.DATA_TYPE AS data_type,
+        c.CHARACTER_MAXIMUM_LENGTH AS max_length,
+        c.IS_NULLABLE AS is_nullable,
+        c.COLUMN_DEFAULT AS default_definition,
+        c.COLUMN_KEY = 'PRI' AS is_primary_key,
+        c.EXTRA AS extra,
+        c.COLUMN_COMMENT AS comment
+      FROM information_schema.COLUMNS c
+      WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ?
+      ORDER BY c.ORDINAL_POSITION;
+    `,
+    values: [scope.schema, table],
+  });
+  const indexRows = await runPlan(pool, {
+    sql: `
+      SELECT
+        INDEX_NAME AS index_name,
+        NON_UNIQUE AS non_unique,
+        INDEX_TYPE AS index_type,
+        COLUMN_NAME AS column_name,
+        SEQ_IN_INDEX AS seq_in_index,
+        COLLATION AS collation
+      FROM information_schema.STATISTICS
+      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+      ORDER BY INDEX_NAME, SEQ_IN_INDEX;
+    `,
+    values: [scope.schema, table],
+  });
+  const constraintRows = await runPlan(pool, {
+    sql: `
+      SELECT
+        tc.CONSTRAINT_NAME AS constraint_name,
+        tc.CONSTRAINT_TYPE AS constraint_type,
+        kcu.COLUMN_NAME AS column_name,
+        kcu.ORDINAL_POSITION AS ordinal_position,
+        kcu.REFERENCED_TABLE_SCHEMA AS referenced_schema,
+        kcu.REFERENCED_TABLE_NAME AS referenced_table,
+        kcu.REFERENCED_COLUMN_NAME AS referenced_column
+      FROM information_schema.TABLE_CONSTRAINTS tc
+      LEFT JOIN information_schema.KEY_COLUMN_USAGE kcu
+        ON kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+       AND kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+       AND kcu.TABLE_SCHEMA = tc.TABLE_SCHEMA
+       AND kcu.TABLE_NAME = tc.TABLE_NAME
+      WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ?
+      ORDER BY tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION;
+    `,
+    values: [scope.schema, table],
+  });
+  let checkRows = [];
+  try {
+    checkRows = await runPlan(pool, {
+      sql: `
+        SELECT
+          tc.CONSTRAINT_NAME AS constraint_name,
+          cc.CHECK_CLAUSE AS definition
+        FROM information_schema.TABLE_CONSTRAINTS tc
+        JOIN information_schema.CHECK_CONSTRAINTS cc
+          ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+         AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+        WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ? AND tc.CONSTRAINT_TYPE = 'CHECK'
+        ORDER BY tc.CONSTRAINT_NAME;
+      `,
+      values: [scope.schema, table],
+    });
+  } catch {
+    // Older MySQL and MariaDB builds can lack CHECK_CONSTRAINTS; the rest of the metadata stands.
+    checkRows = [];
+  }
+  const tableRows = await runPlan(pool, {
+    sql: `
+      SELECT
+        TABLE_NAME AS table_name,
+        TABLE_TYPE AS object_type,
+        TABLE_ROWS AS row_estimate,
+        TABLE_COMMENT AS comment
+      FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?;
+    `,
+    values: [scope.schema, table],
+  });
+  const indexes = new Map();
+  for (const row of indexRows) {
+    const index = indexes.get(row.index_name) || {
+      name: row.index_name,
+      type: String(row.index_type || 'unknown').toLowerCase(),
+      unique: Number(row.non_unique) === 0,
+      primary_key: row.index_name === 'PRIMARY',
+      key_columns: [],
+      included_columns: [],
+    };
+    index.key_columns.push(row.column_name);
+    indexes.set(row.index_name, index);
+  }
+  const constraints = [];
+  const keyConstraints = new Map();
+  const foreignKeys = new Map();
+  for (const row of constraintRows) {
+    const type = String(row.constraint_type || '').toLowerCase();
+    if (type === 'foreign key') {
+      const constraint = foreignKeys.get(row.constraint_name) || {
+        name: row.constraint_name,
+        type: 'foreign_key',
+        columns: [],
+      };
+      if (row.column_name) {
+        constraint.columns.push({
+          column: row.column_name,
+          referenced_schema: row.referenced_schema,
+          referenced_table: row.referenced_table,
+          referenced_column: row.referenced_column,
+        });
+      }
+      foreignKeys.set(row.constraint_name, constraint);
+    } else if (type === 'primary key' || type === 'unique') {
+      const constraint = keyConstraints.get(row.constraint_name) || {
+        name: row.constraint_name,
+        type: type === 'primary key' ? 'primary_key' : 'unique',
+        columns: [],
+      };
+      if (row.column_name) constraint.columns.push(row.column_name);
+      keyConstraints.set(row.constraint_name, constraint);
+    }
+  }
+  constraints.push(...keyConstraints.values(), ...foreignKeys.values());
+  for (const row of checkRows) {
+    constraints.push({ name: row.constraint_name, type: 'check', definition: row.definition });
+  }
+  const tableRow = tableRows[0] ?? {};
+  return {
+    columns: columns.map((row) => {
+      const extra = String(row.extra || '');
+      return {
+        name: row.column_name,
+        nullable: row.is_nullable === 'YES',
+        primary_key: Boolean(row.is_primary_key),
+        type: String(row.data_type || 'unknown').toLowerCase(),
+        ...(row.default_definition != null ? { default: row.default_definition } : {}),
+        identity: /auto_increment/i.test(extra),
+        computed: /generated/i.test(extra) || /virtual|stored/i.test(extra),
+        ...(row.comment ? { comment: row.comment } : {}),
+      };
+    }),
+    indexes: [...indexes.values()],
+    constraints,
+    row_estimate: tableRow.row_estimate == null ? null : Number(tableRow.row_estimate),
+    comment: tableRow.comment || null,
+  };
+}
+
 // A MySQL schema is a database: there is no second namespace level, so both arguments name the same
 // thing. The catalog lives in the schema, so a schema that does not exist has no objects to list,
 // and the caller hears that rather than a connection failure.
@@ -402,6 +557,7 @@ export function createMysqlDialect({ driver = mysql } = {}) {
     catalogPlan,
     previewPlan,
     mapCatalogRows,
+    describeTableMetadata,
     resolveScope,
     defaultSchema,
   };

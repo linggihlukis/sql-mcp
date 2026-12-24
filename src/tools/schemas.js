@@ -16,12 +16,14 @@ export const databaseToolSchemas = {
     connection: requiredConnection(),
     database: optionalDatabase.describe('Database name (defaults to the connection\'s configured database)'),
     schema: optionalSchema.describe('Schema name (defaults to public/default)'),
+    include_metadata: z.boolean().optional().describe('Include row estimates and table comments (default false)'),
   },
   describe_table: {
     connection: requiredConnection(),
     database: optionalDatabase.describe('Database name (defaults to the connection\'s configured database)'),
     schema: optionalSchema.describe('Schema name (defaults to public/default)'),
     table: z.string().min(1).describe('Table name'),
+    include_metadata: z.boolean().optional().describe('Include indexes, constraints, identity/computed columns, comments, and row estimates (default false)'),
   },
   execute_sql: {
     connection: requiredConnection(),
